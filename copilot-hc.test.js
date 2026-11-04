@@ -7,6 +7,15 @@ const { createRewriteState, rewrite, rewriteOsc, sanitizeManagedSettingsCache, r
 
 const ESC = String.fromCharCode(27);
 
+async function withTemporaryHome(prefix, callback) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  try {
+    return await callback(home);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
 test('keeps the dark prompt panel background unchanged', () => {
   const sgr = `${ESC}[48;2;20;27;34m`;
   assert.equal(rewrite(sgr), sgr);
@@ -122,6 +131,336 @@ test('resolveConfiguredModel reads model from settings.json and tolerates commen
     const model = resolveConfiguredModel(tmpDir);
     assert.equal(model, 'claude-sonnet-4.6');
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('isolates concurrent command histories and seeds new instances from the latest history', () =>
+  withTemporaryHome('copilot-history-command-', async home => {
+  const { wrapHistoryApi } = require('./copilot-history-isolation.cjs');
+  const historyStore = new Map();
+  const key = (homePath, sessionId) => JSON.stringify([homePath, sessionId]);
+  const copy = value => value === undefined ? undefined : structuredClone(value);
+  const makeNativeApi = () => ({
+    cliCommandHistoryLoadWithIds: async (homePath, sessionId) =>
+      copy(historyStore.get(key(homePath, sessionId)) ?? {}),
+    cliCommandHistoryWriteWithIds: async (homePath, sessionId, data) => {
+      historyStore.set(key(homePath, sessionId), copy(data));
+    },
+    cliCommandHistoryPath: (homePath, sessionId) => sessionId
+      ? path.join(homePath, 'command-history-state', `${sessionId}.json`)
+      : path.join(homePath, 'command-history-state.json'),
+  });
+  const instanceAId = 'copilot-hc-1-00000000-0000-4000-8000-000000000001';
+  const instanceBId = 'copilot-hc-1-00000000-0000-4000-8000-000000000002';
+  const instanceA = wrapHistoryApi(makeNativeApi(), instanceAId);
+  const instanceB = wrapHistoryApi(makeNativeApi(), instanceBId);
+  historyStore.set(key(home, ''), { commandHistory: ['seed-command'] });
+
+  assert.deepEqual(
+    await instanceA.cliCommandHistoryLoadWithIds(home, ''),
+    { commandHistory: ['seed-command'] },
+  );
+  assert.deepEqual(
+    await instanceB.cliCommandHistoryLoadWithIds(home, ''),
+    { commandHistory: ['seed-command'] },
+  );
+
+  await instanceA.cliCommandHistoryWriteWithIds(home, '', {
+    commandHistory: ['seed-command', 'cmd-from-instance-1'],
+  });
+  assert.deepEqual(
+    await instanceB.cliCommandHistoryLoadWithIds(home, ''),
+    { commandHistory: ['seed-command'] },
+    'a running instance must not import commands written by another instance',
+  );
+
+  await instanceB.cliCommandHistoryWriteWithIds(home, '', {
+    commandHistory: ['seed-command', 'cmd-from-instance-2'],
+  });
+  const instanceC = wrapHistoryApi(
+    makeNativeApi(),
+    'copilot-hc-1-00000000-0000-4000-8000-000000000003',
+  );
+  assert.deepEqual(
+    await instanceC.cliCommandHistoryLoadWithIds(home, ''),
+    { commandHistory: ['seed-command', 'cmd-from-instance-2'] },
+    'a new instance must seed from the latest completed history write',
+  );
+  assert.deepEqual(
+    await instanceA.cliCommandHistoryLoadWithIds(home, ''),
+    { commandHistory: ['seed-command', 'cmd-from-instance-1'] },
+    'a later global snapshot must not overwrite an existing instance history',
+  );
+  assert.equal(
+    instanceA.cliCommandHistoryPath(home, ''),
+    path.join(home, 'command-history-state', `${instanceAId}.json`),
+  );
+}));
+
+test('persists empty command and mention initialization across child restarts', () =>
+  withTemporaryHome('copilot-empty-history-', async home => {
+  const { wrapHistoryApi } = require('./copilot-history-isolation.cjs');
+  const historyStore = new Map();
+  const key = (kind, homePath, sessionId) => JSON.stringify([kind, homePath, sessionId]);
+  const copy = value => value === undefined ? undefined : structuredClone(value);
+  let nativeGlobalMentionReads = 0;
+  let nativeGlobalMentionWrites = 0;
+  const makeNativeApi = () => ({
+    cliCommandHistoryLoadWithIds: async (homePath, sessionId) =>
+      copy(historyStore.get(key('commands', homePath, sessionId)) ?? {}),
+    cliCommandHistoryWriteWithIds: async (homePath, sessionId, data) => {
+      historyStore.set(key('commands', homePath, sessionId), copy(data));
+    },
+    cliCommandHistoryPath: (homePath, sessionId) => sessionId
+      ? path.join(homePath, 'command-history-state', `${sessionId}.json`)
+      : path.join(homePath, 'command-history-state.json'),
+    cliSessionMentionHistoryLoad: async (homePath, sessionId) => {
+      if (sessionId === '') nativeGlobalMentionReads += 1;
+      return copy(historyStore.get(key('mentions', homePath, sessionId)) ?? []);
+    },
+    cliSessionMentionHistoryWrite: async (homePath, sessionId, mentions) => {
+      if (sessionId === '') nativeGlobalMentionWrites += 1;
+      historyStore.set(key('mentions', homePath, sessionId), copy(mentions));
+    },
+  });
+  const instanceAId = 'copilot-hc-1-00000000-0000-4000-8000-000000000004';
+  const instanceBId = 'copilot-hc-1-00000000-0000-4000-8000-000000000005';
+  const instanceA = wrapHistoryApi(
+    makeNativeApi(),
+    instanceAId,
+  );
+  const instanceB = wrapHistoryApi(
+    makeNativeApi(),
+    instanceBId,
+  );
+
+  assert.deepEqual(await instanceA.cliCommandHistoryLoadWithIds(home, ''), {});
+  assert.deepEqual(await instanceA.cliSessionMentionHistoryLoad(home, ''), []);
+
+  await instanceB.cliCommandHistoryWriteWithIds(home, '', {
+    commandHistory: ['command-B'],
+  });
+  const mentionB = [{
+    command: 'command-B',
+    sessionId: 'synthetic-session-B',
+    displayText: 'mention-B',
+    startIndex: 0,
+  }];
+  await instanceB.cliSessionMentionHistoryWrite(home, '', mentionB);
+
+  const restartedA = wrapHistoryApi(makeNativeApi(), instanceAId);
+  assert.deepEqual(
+    await restartedA.cliCommandHistoryLoadWithIds(home, ''),
+    {},
+    'an empty command history stays empty after another wrapper writes',
+  );
+  assert.deepEqual(
+    await restartedA.cliSessionMentionHistoryLoad(home, ''),
+    [],
+    'an empty mention history stays empty after another wrapper writes',
+  );
+
+  await instanceB.cliCommandHistoryWriteWithIds(home, '', { commandHistory: [] });
+  await instanceB.cliSessionMentionHistoryWrite(home, '', []);
+  const instanceC = wrapHistoryApi(
+    makeNativeApi(),
+    'copilot-hc-1-00000000-0000-4000-8000-000000000006',
+  );
+  assert.deepEqual(await instanceC.cliCommandHistoryLoadWithIds(home, ''), {});
+  assert.deepEqual(await instanceC.cliSessionMentionHistoryLoad(home, ''), []);
+
+  for (const [store, instanceId] of [['commands', instanceAId], ['mentions', instanceAId]]) {
+    const marker = path.join(
+      home,
+      'copilot-hc-history',
+      'initialization',
+      store,
+      `${instanceId}.json`,
+    );
+    assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).initialized, true);
+  }
+  assert.equal(nativeGlobalMentionReads, 1, 'a persisted empty mirror must not re-read native global history');
+  assert.equal(nativeGlobalMentionWrites, 0, 'wrapper mention writes must not target native global history');
+}));
+
+test('isolates session mention histories and publishes the latest mention snapshot', () =>
+  withTemporaryHome('copilot-mention-history-', async home => {
+  const { wrapHistoryApi } = require('./copilot-history-isolation.cjs');
+  const store = new Map();
+  const key = (kind, homePath, sessionId) => JSON.stringify([kind, homePath, sessionId]);
+  const copy = value => value === undefined ? undefined : structuredClone(value);
+  let nativeGlobalMentionReads = 0;
+  let nativeGlobalMentionWrites = 0;
+  const makeNativeApi = () => ({
+    cliCommandHistoryLoadWithIds: async (homePath, sessionId) =>
+      copy(store.get(key('commands', homePath, sessionId)) ?? {}),
+    cliCommandHistoryWriteWithIds: async (homePath, sessionId, data) => {
+      store.set(key('commands', homePath, sessionId), copy(data));
+    },
+    cliCommandHistoryPath: (homePath, sessionId) => sessionId
+      ? path.join(homePath, 'command-history-state', `${sessionId}.json`)
+      : path.join(homePath, 'command-history-state.json'),
+    cliSessionMentionHistoryLoad: async (homePath, sessionId) => {
+      if (sessionId === '') nativeGlobalMentionReads += 1;
+      return copy(store.get(key('mentions', homePath, sessionId)) ?? []);
+    },
+    cliSessionMentionHistoryWrite: async (homePath, sessionId, mentions) => {
+      if (sessionId === '') nativeGlobalMentionWrites += 1;
+      store.set(key('mentions', homePath, sessionId), copy(mentions));
+    },
+  });
+  const instanceAId = 'copilot-hc-1-00000000-0000-4000-8000-000000000006';
+  const instanceBId = 'copilot-hc-1-00000000-0000-4000-8000-000000000007';
+  const instanceA = wrapHistoryApi(makeNativeApi(), instanceAId);
+  const instanceB = wrapHistoryApi(makeNativeApi(), instanceBId);
+  const seed = [{ text: 'seed-reference' }];
+  store.set(key('mentions', home, ''), seed);
+
+  assert.deepEqual(await instanceA.cliSessionMentionHistoryLoad(home, ''), seed);
+  assert.deepEqual(await instanceB.cliSessionMentionHistoryLoad(home, ''), seed);
+  await instanceA.cliSessionMentionHistoryWrite(home, '', [...seed, { text: 'reference-from-a' }]);
+  assert.deepEqual(
+    await instanceB.cliSessionMentionHistoryLoad(home, ''),
+    seed,
+    'a running instance must not import session references written by another instance',
+  );
+
+  await instanceB.cliSessionMentionHistoryWrite(home, '', [...seed, { text: 'reference-from-b' }]);
+  const instanceC = wrapHistoryApi(
+    makeNativeApi(),
+    'copilot-hc-1-00000000-0000-4000-8000-000000000008',
+  );
+  assert.deepEqual(
+    await instanceC.cliSessionMentionHistoryLoad(home, ''),
+    [...seed, { text: 'reference-from-b' }],
+    'a new instance must seed from the latest session-reference write',
+  );
+  assert.equal(nativeGlobalMentionReads, 1, 'only a missing mirror may import native global mentions');
+  assert.equal(nativeGlobalMentionWrites, 0, 'wrapper writes must update the mirror, not native global history');
+  assert.deepEqual(store.get(key('mentions', home, '')), seed, 'native global mention history remains unchanged');
+}));
+
+test('mention mirror preserves native global and local history in the same home', async () => {
+  const { wrapHistoryApi } = require('./copilot-history-isolation.cjs');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-mention-contract-'));
+  let nativeGlobalWrites = 0;
+  const mentionPath = (homePath, sessionId) => sessionId
+    ? path.join(homePath, 'session-mention-history-state', `${sessionId}.json`)
+    : path.join(homePath, 'session-mention-history-state.json');
+  const makeApi = () => ({
+    cliSessionMentionHistoryLoad: async (homePath, sessionId) => {
+      const file = mentionPath(homePath, sessionId);
+      return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+    },
+    cliSessionMentionHistoryWrite: async (homePath, sessionId, mentions) => {
+      if (sessionId === '') nativeGlobalWrites += 1;
+      if (sessionId === '' && fs.existsSync(path.join(homePath, 'session-mention-history-state'))) {
+        throw new Error('Persistence error: I/O error: Access is denied. (os error 5)');
+      }
+      const file = mentionPath(homePath, sessionId);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(mentions));
+    },
+  });
+  const id = suffix => `copilot-hc-1-00000000-0000-4000-8000-00000000000${suffix}`;
+  const mention = suffix => ({
+    command: `command-${suffix}`,
+    sessionId: `synthetic-session-${suffix}`,
+    displayText: `mention-${suffix}`,
+    startIndex: 0,
+  });
+  try {
+    const nativeGlobal = [mention('native-global')];
+    const nativeLocal = [mention('native-local')];
+    const nativeLocalSessionId = 'synthetic-native-local';
+    const rawApi = makeApi();
+    await rawApi.cliSessionMentionHistoryWrite(home, '', nativeGlobal);
+    await rawApi.cliSessionMentionHistoryWrite(home, nativeLocalSessionId, nativeLocal);
+    const nativeLocalFile = mentionPath(home, nativeLocalSessionId);
+    const nativeLocalContents = fs.readFileSync(nativeLocalFile, 'utf8');
+
+    const a = wrapHistoryApi(makeApi(), id(1));
+    assert.deepEqual(await a.cliSessionMentionHistoryLoad(home, ''), nativeGlobal);
+    await a.cliSessionMentionHistoryWrite(home, '', [...nativeGlobal, mention('A')]);
+    const b = wrapHistoryApi(makeApi(), id(2));
+    assert.deepEqual(await b.cliSessionMentionHistoryLoad(home, ''), [...nativeGlobal, mention('A')]);
+    await b.cliSessionMentionHistoryWrite(home, '', [...nativeGlobal, mention('A'), mention('B')]);
+    const c = wrapHistoryApi(makeApi(), id(3));
+    assert.deepEqual(
+      await c.cliSessionMentionHistoryLoad(home, ''),
+      [...nativeGlobal, mention('A'), mention('B')],
+    );
+    assert.deepEqual(
+      await wrapHistoryApi(makeApi(), id(1)).cliSessionMentionHistoryLoad(home, ''),
+      [...nativeGlobal, mention('A')],
+    );
+    assert.deepEqual(
+      await wrapHistoryApi(makeApi(), id(2)).cliSessionMentionHistoryLoad(home, ''),
+      [...nativeGlobal, mention('A'), mention('B')],
+    );
+    assert.equal(nativeGlobalWrites, 1, 'wrapper writes must never target the native global mention store');
+    assert.deepEqual(await rawApi.cliSessionMentionHistoryLoad(home, ''), nativeGlobal);
+    assert.deepEqual(await rawApi.cliSessionMentionHistoryLoad(home, nativeLocalSessionId), nativeLocal);
+    assert.equal(fs.readFileSync(nativeLocalFile, 'utf8'), nativeLocalContents);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('maintenance keeps the active history fresh and prunes only stale wrapper histories', t => {
+  const { runPeriodicCopilotMaintenance } = require('./copilot-hc.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-history-maintenance-'));
+  const originalHomedir = os.homedir;
+  os.homedir = () => tmpDir;
+  try {
+    const copilotHome = path.join(tmpDir, '.copilot');
+    const historyDir = path.join(copilotHome, 'command-history-state');
+    fs.mkdirSync(historyDir, { recursive: true });
+
+    const activeId = 'copilot-hc-1-00000000-0000-4000-8000-000000000009';
+    const staleId = 'copilot-hc-1-00000000-0000-4000-8000-000000000010';
+    const activeFile = path.join(historyDir, `${activeId}.json`);
+    const staleFile = path.join(historyDir, `${staleId}.json`);
+    const unrelatedFile = path.join(historyDir, 'another-copilot-session.json');
+    for (const file of [activeFile, staleFile, unrelatedFile]) {
+      fs.writeFileSync(file, '{}', 'utf8');
+    }
+
+    // Age alone is insufficient: pruning requires a known owner confirmed dead.
+    const staleOwnerPid = 91103;
+    const staleOwnerFile = path.join(copilotHome, 'copilot-hc-history', 'owners', `${staleId}.json`);
+    fs.mkdirSync(path.dirname(staleOwnerFile), { recursive: true });
+    fs.writeFileSync(staleOwnerFile, JSON.stringify({
+      version: 1,
+      instanceId: staleId,
+      ownerPid: staleOwnerPid,
+      ownerToken: 'stale-maintenance-owner',
+    }), 'utf8');
+    const originalKill = process.kill;
+    const ownerProbe = t.mock.method(process, 'kill', (pid, signal) => {
+      if (pid !== staleOwnerPid) return originalKill(pid, signal);
+      assert.equal(signal, 0);
+      throw Object.assign(new Error('synthetic dead owner'), { code: 'ESRCH' });
+    });
+
+    const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const file of [activeFile, staleFile, unrelatedFile, staleOwnerFile]) {
+      fs.utimesSync(file, oldTime, oldTime);
+    }
+
+    runPeriodicCopilotMaintenance(activeId);
+
+    assert.ok(ownerProbe.mock.callCount() > 0, 'maintenance must confirm owner death before pruning');
+    assert.ok(fs.existsSync(activeFile), 'the active history must be retained');
+    assert.ok(
+      fs.statSync(activeFile).mtimeMs > oldTime.getTime(),
+      'the active history must be touched before pruning',
+    );
+    assert.equal(fs.existsSync(staleFile), false, 'stale wrapper history must be pruned');
+    assert.ok(fs.existsSync(unrelatedFile), 'non-wrapper Copilot histories must be left alone');
+  } finally {
+    os.homedir = originalHomedir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

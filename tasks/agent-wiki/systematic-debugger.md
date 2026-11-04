@@ -16,3 +16,21 @@ subdued border color in the glyph-specific rewrite and apply the normal bright
 foreground transform to ordinary text. Foreground resets (`39`, `0`, and
 bare resets) should be emitted as explicit white because terminal-default
 color handling is not reliable for this wrapper.
+
+## 2026-11-04 — Native mention persistence needs filesystem integration coverage
+
+On the installed Windows cli-native addon 1.0.106-9, an empty-ID mention
+write succeeds in a fresh synthetic home but fails with Access denied
+(os error 5) when `session-mention-history-state/` exists there. Creating
+only that empty directory reproduced the failure; removing it made the
+same write succeed. A nonempty-ID mention write creates that directory.
+The equivalent command-history experiment succeeded with its directory
+present. This establishes the directory-dependent native conflict, not
+the addon's internal failing syscall. Map-only API stubs missed it.
+Evidence: the native regression in `test/copilot-history-native.test.js`
+failed on A's mention write before the namespace fix and passed A/B/C
+plus A/B restarts afterward; synthetic homes were removed in both runs.
+Unchanged native limitation: unrelated explicit-session mention writes
+can still create the conflicting directory at the original global home.
+Follow-up owner: repository maintainers, keep the opt-in actual-addon
+regression in the Windows release verification gate.

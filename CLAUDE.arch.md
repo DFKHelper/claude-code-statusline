@@ -40,14 +40,16 @@
 <!-- AUTO-GENERATED ARCHITECTURE COMPONENT MAP: DO NOT EDIT DIRECTLY -->
 | Module Path | Layer / Role | Primary Exports | Architectural Purpose |
 | :--- | :--- | :--- | :--- |
-| `copilot-hc.js` | **PTY Proxy / Terminal Filter** | `boostGrayBackground`, `createRewriteState`, `transformColor`, `transformSgrParams`, `rewrite` *(+3 more)* | High-contrast / neon proxy for GitHub Copilot CLI |
+| `copilot-hc.js` | **PTY Proxy / Terminal Filter** | `boostGrayBackground`, `createRewriteState`, `transformColor`, `transformSgrParams`, `rewrite` *(+4 more)* | High-contrast / neon proxy for GitHub Copilot CLI |
+| `copilot-history-isolation.cjs` | **Domain Core** | `pruneOldInstanceHistoryFiles`, `touchInstanceHistoryFile`, `wrapHistoryApi` | Component implementation |
+| `copilot-history-storage.cjs` | **Domain Core** | `hasInitializedStore`, `instanceHistoryPath`, `isValidInstanceId`, `pruneOldInstanceHistoryFiles`, `readMentionSnapshot` *(+7 more)* | Component implementation |
 | `install.js` | **Setup / Settings Installer** | *(CLI Executable / Script)* | Backs up Claude Code's and Copilot CLI's settings.json and (re)adds the statusLine entry to each |
 | `scripts/install-git-hooks.mjs` | **DevOps / Hook Manager** | *(CLI Executable / Script)* | Installs the pre-commit Git hook that automatically synchronizes architecture documentation and stages changes prior to… |
 | `scripts/sync-arch-docs.mjs` | **Architecture Guard / Sync Engine** | *(CLI Executable / Script)* | Automated Architecture Documentation Synchronizer |
 | `statusline-debug.js` | **Diagnostic / Inspection Tool** | *(CLI Executable / Script)* | Captures the raw JSON Claude Code pipes to the status line command |
 | `statusline.js` | **CLI / Status Line Generator** | *(CLI Executable / Script)* | Dual-compatible status line for both Claude Code and GitHub Copilot CLI |
 
-*Total Modules Analyzed: 6*
+*Total Modules Analyzed: 8*
 <!-- ARCH_COMPONENTS_END -->
 
 ---

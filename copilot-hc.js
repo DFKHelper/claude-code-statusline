@@ -6,9 +6,9 @@
 // Copilot CLI's TUI emits explicit 24-bit truecolor (and some standard
 // 16/256-color) ANSI SGR codes for its text, borders, and status line
 // (e.g. "\x1b[38;2;145;152;161m" for secondary/dim labels). These are
-// hardcoded in the copilot.exe binary and bypass the terminal's color
+// hardcoded in the Copilot CLI bundle and bypass the terminal's color
 // scheme entirely -- so no terminal theme change can fix low contrast or
-// dull colors. This wrapper spawns the real copilot.exe inside a
+// dull colors. This wrapper starts Copilot's installed Node entrypoint inside a
 // pseudo-console (so it still detects a TTY and emits color), intercepts
 // its output stream byte-for-byte, and rewrites every color-setting SGR
 // sequence through transformColor() before forwarding to the real
@@ -28,6 +28,12 @@ const pty = require('node-pty');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const {
+  pruneOldInstanceHistoryFiles,
+  touchInstanceHistoryFile,
+} = require('./copilot-history-isolation.cjs');
 
 const NPM_COPILOT = process.env.APPDATA
   ? path.join(process.env.APPDATA, 'npm', 'node_modules', '@github', 'copilot', 'node_modules', '@github', 'copilot-win32-x64', 'copilot.exe')
@@ -39,6 +45,45 @@ const WINGET_COPILOT = process.env.LOCALAPPDATA
 const REAL_COPILOT = (WINGET_COPILOT && fs.existsSync(WINGET_COPILOT))
   ? WINGET_COPILOT
   : NPM_COPILOT;
+
+function resolveCopilotEntrypoint(executable) {
+  if (!executable) throw new Error('Copilot CLI executable path is not configured');
+
+  const npmEntrypoint = path.join(path.dirname(executable), 'app.js');
+  if (fs.existsSync(npmEntrypoint)) return npmEntrypoint;
+
+  let versionOutput;
+  try {
+    versionOutput = execFileSync(executable, ['--version'], {
+      encoding: 'utf8',
+      timeout: 10000,
+      windowsHide: true,
+    });
+  } catch (error) {
+    throw new Error(`Unable to read Copilot CLI version from ${executable}`, { cause: error });
+  }
+
+  const version = versionOutput.match(/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?\b/)?.[0];
+  if (!version) {
+    throw new Error(`Unable to parse Copilot CLI version from: ${versionOutput.trim()}`);
+  }
+  if (!process.env.LOCALAPPDATA) {
+    throw new Error('LOCALAPPDATA is required to locate the installed Copilot CLI entrypoint');
+  }
+
+  const entrypoint = path.join(
+    process.env.LOCALAPPDATA,
+    'copilot',
+    'pkg',
+    'win32-x64',
+    version,
+    'cli-main.js',
+  );
+  if (!fs.existsSync(entrypoint)) {
+    throw new Error(`Copilot CLI entrypoint not found for version ${version}: ${entrypoint}`);
+  }
+  return entrypoint;
+}
 
 // How close R/G/B must be to each other to be treated as "grayish" (as
 // opposed to a real hue like the diff red/green) rather than a color with
@@ -358,6 +403,67 @@ function sanitizeManagedSettingsCache(customDir) {
 }
 
 /**
+ * Performs periodic background maintenance on Copilot cache/session files:
+ * 1. Prunes session-state directories older than 60 days.
+ * 2. Runs non-blocking PASSIVE WAL checkpoint on session-store.db (at most once every 6 hours).
+ */
+function runPeriodicCopilotMaintenance(instanceId = null, now = () => Date.now()) {
+  try {
+    const copilotHome = path.join(os.homedir(), '.copilot');
+    const markerFile = path.join(copilotHome, '.last_maintenance_ts');
+    const nowMs = now();
+
+    if (instanceId) {
+      try {
+        touchInstanceHistoryFile(copilotHome, instanceId, nowMs);
+      } catch (_) {}
+    }
+
+    // Rate-limit maintenance to once every 6 hours
+    if (fs.existsSync(markerFile)) {
+      try {
+        const lastTs = parseInt(fs.readFileSync(markerFile, 'utf8'), 10);
+        if (Number.isFinite(lastTs) && (nowMs - lastTs) < 6 * 60 * 60 * 1000) {
+          return;
+        }
+      } catch (_) {}
+    }
+
+    fs.writeFileSync(markerFile, String(nowMs), 'utf8');
+
+    try {
+      pruneOldInstanceHistoryFiles(copilotHome, nowMs, instanceId);
+    } catch (_) {}
+
+    // 1. Prune session-state directories older than 60 days
+    const sessionStateDir = path.join(copilotHome, 'session-state');
+    if (fs.existsSync(sessionStateDir)) {
+      const SIXTY_DAYS_MS = 60 * 24 * 60 * 60 * 1000;
+      const entries = fs.readdirSync(sessionStateDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          const entryPath = path.join(sessionStateDir, entry.name);
+          try {
+            const stats = fs.statSync(entryPath);
+            if (nowMs - stats.mtimeMs >= SIXTY_DAYS_MS) {
+              fs.rmSync(entryPath, { recursive: true, force: true });
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 2. Perform non-blocking PASSIVE checkpoint on session-store.db via sqlite3 CLI or python if present
+    const sessionStorePath = path.join(copilotHome, 'session-store.db');
+    if (fs.existsSync(sessionStorePath)) {
+      const { exec } = require('child_process');
+      const pyCmd = `python -c "import sqlite3; conn=sqlite3.connect(r'${sessionStorePath}'); conn.execute('PRAGMA wal_checkpoint(PASSIVE);'); conn.close()"`;
+      exec(pyCmd, { windowsHide: true }, () => {});
+    }
+  } catch (_) {}
+}
+
+/**
  * Resolves the currently configured default model from local or user settings.json.
  * Checks project-level .github/copilot/settings.json or .copilot/settings.json first,
  * then falls back to user-level ~/.copilot/settings.json.
@@ -389,6 +495,10 @@ if (require.main === module) {
   const cols = process.stdout.columns || 120;
   const rows = process.stdout.rows || 30;
 
+  const copilotEntrypoint = resolveCopilotEntrypoint(REAL_COPILOT);
+  const historyPreloadPath = path.join(__dirname, 'copilot-history-isolation.cjs');
+  const historyInstanceId = `copilot-hc-${process.pid}-${randomUUID()}`;
+
   let child = null;
   let tail = '';
   const MAX_SEQ_LEN = 40;
@@ -399,7 +509,12 @@ if (require.main === module) {
     rewriteState = createRewriteState();
     sanitizeManagedSettingsCache();
 
-    child = pty.spawn(REAL_COPILOT, args, {
+    child = pty.spawn(process.execPath, [
+      '--require',
+      historyPreloadPath,
+      copilotEntrypoint,
+      ...args,
+    ], {
       name: process.env.TERM || 'xterm-256color',
       cols: process.stdout.columns || cols,
       rows: process.stdout.rows || rows,
@@ -407,6 +522,8 @@ if (require.main === module) {
       env: {
         ...process.env,
         COPILOT_SUPERVISED: '1',
+        COPILOT_HISTORY_INSTANCE_ID: historyInstanceId,
+        COPILOT_HISTORY_PRELOAD: '1',
         COPILOT_LOADER_PID: String(process.pid),
         COPILOT_AUTO_UPDATE: process.env.COPILOT_AUTO_UPDATE ?? 'false',
       },
@@ -489,7 +606,13 @@ if (require.main === module) {
   ];
   startChild(initialCliArgs, process.cwd());
 
-  const sanitizeTimer = setInterval(sanitizeManagedSettingsCache, 30000);
+  // Run periodic maintenance in background on session launch
+  setTimeout(() => runPeriodicCopilotMaintenance(historyInstanceId), 5000).unref();
+
+  const sanitizeTimer = setInterval(() => {
+    sanitizeManagedSettingsCache();
+    runPeriodicCopilotMaintenance(historyInstanceId);
+  }, 30000);
   if (sanitizeTimer.unref) sanitizeTimer.unref();
 
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
@@ -500,6 +623,15 @@ if (require.main === module) {
 
   process.stdout.on('resize', () => {
     if (child) child.resize(process.stdout.columns || cols, process.stdout.rows || rows);
+  });
+
+  process.stdin.on('end', () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.stdin.on('close', () => {
+    cleanup();
+    process.exit(0);
   });
 
   function cleanup() {
@@ -523,4 +655,5 @@ module.exports = {
   rewriteOsc,
   sanitizeManagedSettingsCache,
   resolveConfiguredModel,
+  runPeriodicCopilotMaintenance,
 };

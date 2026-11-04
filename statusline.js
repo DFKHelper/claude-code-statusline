@@ -23,8 +23,8 @@
 // their own too, since the statusline command's stdout is only ever piped
 // through copilot.exe (and, if installed, the copilot-hc.js wrapper).
 
-// Hard exit after 3s in case stdin never closes (prevents process accumulation)
-setTimeout(() => process.exit(0), 3000).unref();
+// Hard exit after 1s in case stdin never closes (prevents process accumulation)
+setTimeout(() => process.exit(0), 1000).unref();
 
 // Neon truecolor palette (foreground only; "0m" still resets to default).
 const FG = {
