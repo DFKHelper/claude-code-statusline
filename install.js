@@ -120,6 +120,81 @@ function install(t) {
 // Windows paths are case-insensitive, so compare/hash them lowercased there.
 const norm = p => { p = path.resolve(p); return process.platform === 'win32' ? p.toLowerCase() : p; };
 
+// Quotes a path for double-quoted command string embedding
+function quotePath(p) {
+  return /\s/.test(p) ? '"' + p + '"' : p;
+}
+
+function installShellWrappers() {
+  const hcScript = path.join(__dirname, 'copilot-hc.js');
+  const nodeExe = process.execPath;
+  const psWrapper = [
+    '',
+    '# claude-statusline high-contrast copilot wrapper',
+    'function copilot {',
+    '    & ' + quotePath(nodeExe) + ' ' + quotePath(hcScript) + ' @args',
+    '}',
+    '',
+  ].join('\r\n');
+
+  const bashScript = hcScript.replace(/\\/g, '/');
+  const bashNode = nodeExe.replace(/\\/g, '/');
+  const bashAlias = `\nalias copilot='${bashNode} "${bashScript}"'\n`;
+
+  const home = os.homedir();
+  const candidates = [];
+
+  if (process.platform === 'win32') {
+    const docs = [path.join(home, 'Documents')];
+    // Probe all OneDrive commercial/personal redirected document directories dynamically
+    try {
+      const entries = fs.readdirSync(home, { withFileTypes: true });
+      for (const ent of entries) {
+        if (ent.isDirectory() && ent.name.toLowerCase().startsWith('onedrive')) {
+          const oneDocs = path.join(home, ent.name, 'Documents');
+          if (!docs.includes(oneDocs)) docs.push(oneDocs);
+        }
+      }
+    } catch (_) {}
+
+    for (const d of docs) {
+      candidates.push({
+        type: 'pwsh',
+        path: path.join(d, 'PowerShell', 'Microsoft.PowerShell_profile.ps1'),
+      });
+      candidates.push({
+        type: 'pwsh',
+        path: path.join(d, 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1'),
+      });
+    }
+  }
+
+  candidates.push({ type: 'bash', path: path.join(home, '.bashrc') });
+
+  let updatedCount = 0;
+  for (const cand of candidates) {
+    try {
+      const exists = fs.existsSync(cand.path);
+      if (exists) {
+        const content = fs.readFileSync(cand.path, 'utf8');
+        if (content.includes('copilot-hc.js')) continue;
+        const appendData = cand.type === 'pwsh' ? psWrapper : bashAlias;
+        fs.appendFileSync(cand.path, appendData, 'utf8');
+        console.log('Shell wrapper: configured in ' + cand.path);
+        updatedCount++;
+      } else if (cand.type === 'pwsh') {
+        const parentDir = path.dirname(cand.path);
+        if (fs.existsSync(parentDir)) {
+          fs.writeFileSync(cand.path, psWrapper.trimStart(), 'utf8');
+          console.log('Shell wrapper: created ' + cand.path);
+          updatedCount++;
+        }
+      }
+    } catch (_) {}
+  }
+  return updatedCount;
+}
+
 let ok = true;
 for (const key of only.length ? only : Object.keys(TOOLS)) {
   const T   = TOOLS[key];
@@ -140,4 +215,9 @@ for (const key of only.length ? only : Object.keys(TOOLS)) {
   else if (modes[0] === '--restore') ok = restore(t) && ok;
   else ok = install(t) && ok;
 }
+
+if (!modes.length && (!only.length || only.includes('copilot'))) {
+  installShellWrappers();
+}
+
 process.exit(ok ? 0 : 1);

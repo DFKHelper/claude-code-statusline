@@ -147,7 +147,9 @@ All the brightness/saturation constants live near the top of the file (`DARK_BAC
 
 ## Install script and backups
 
-`node install.js` adds the `statusLine` entry to both `~/.claude/settings.json` and `~/.copilot/settings.json`, keeping every other setting. It skips a tool that has neither a config folder nor backups, and does nothing if the entry is already correct. Before changing a file, it saves a copy to `settings-backups/claude/` or `settings-backups/copilot/`. If `settings.json` is missing but a backup exists (the folder was wiped), it restores the newest backup first, so your other settings come back too.
+`node install.js` adds the `statusLine` entry to both `~/.claude/settings.json` and `~/.copilot/settings.json`, keeping every other setting. On Windows, it also automatically installs the `copilot` shell function into your active PowerShell profiles (including OneDrive-redirected Documents paths) and Git Bash `~/.bashrc` so `copilot-hc.js` wraps Copilot CLI out of the box.
+
+It skips a tool that has neither a config folder nor backups, and does nothing if the entry is already correct. Before changing a file, it saves a copy to `settings-backups/claude/` or `settings-backups/copilot/`. If `settings.json` is missing but a backup exists (the folder was wiped), it restores the newest backup first, so your other settings come back too.
 
 - `node install.js --backup` saves copies without changing anything.
 - `node install.js --restore` puts the newest copy back, recreating the config folder if it's gone. The file it replaces is saved as `pre-restore-*.json`; those are never picked by `--restore`, so running it twice gives the same result.

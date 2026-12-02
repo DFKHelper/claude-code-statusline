@@ -148,3 +148,17 @@ test('rejects unknown and conflicting arguments', () => {
   assert.strictEqual(sb.run(['--bogus']).code, 1);
   assert.strictEqual(sb.run(['--backup', '--restore']).code, 1);
 });
+
+test('auto-configures shell profile wrapper for copilot-hc', () => {
+  const sb = sandbox();
+  sb.write(path.join(sb.home, '.copilot'), {});
+  const pwshProfile = path.join(sb.home, 'Documents', 'PowerShell', 'Microsoft.PowerShell_profile.ps1');
+  fs.mkdirSync(path.dirname(pwshProfile), { recursive: true });
+  fs.writeFileSync(pwshProfile, '# existing profile\n');
+
+  const r = sb.run(['--copilot'], { defaultDirs: true });
+  assert.strictEqual(r.code, 0, r.out);
+  const updated = fs.readFileSync(pwshProfile, 'utf8');
+  assert.match(updated, /function copilot/);
+  assert.match(updated, /copilot-hc\.js/);
+});

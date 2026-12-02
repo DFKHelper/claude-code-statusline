@@ -41,10 +41,28 @@ const NPM_COPILOT = process.env.APPDATA
 const WINGET_COPILOT = process.env.LOCALAPPDATA
   ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'copilot.exe')
   : '';
+const GITHUB_COPILOT_CLI = process.env.LOCALAPPDATA
+  ? path.join(process.env.LOCALAPPDATA, 'GitHubCopilotCLI', 'copilot.exe')
+  : '';
 
-const REAL_COPILOT = (WINGET_COPILOT && fs.existsSync(WINGET_COPILOT))
-  ? WINGET_COPILOT
-  : NPM_COPILOT;
+function findCopilotExecutable() {
+  if (process.env.COPILOT_EXE && fs.existsSync(process.env.COPILOT_EXE)) {
+    return process.env.COPILOT_EXE;
+  }
+  const candidates = [WINGET_COPILOT, GITHUB_COPILOT_CLI, NPM_COPILOT].filter(Boolean);
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const found = execFileSync('where.exe', ['copilot.exe'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim().split(/\r?\n/)[0];
+      if (found && fs.existsSync(found) && !found.endsWith('copilot-hc.js')) return found;
+    } catch (_) {}
+  }
+  return WINGET_COPILOT || GITHUB_COPILOT_CLI || NPM_COPILOT;
+}
+
+const REAL_COPILOT = findCopilotExecutable();
 
 function resolveCopilotEntrypoint(executable) {
   if (!executable) throw new Error('Copilot CLI executable path is not configured');
@@ -459,6 +477,15 @@ function runPeriodicCopilotMaintenance(instanceId = null, now = () => Date.now()
       const { exec } = require('child_process');
       const pyCmd = `python -c "import sqlite3; conn=sqlite3.connect(r'${sessionStorePath}'); conn.execute('PRAGMA wal_checkpoint(PASSIVE);'); conn.close()"`;
       exec(pyCmd, { windowsHide: true }, () => {});
+    }
+
+    // 3. Scavenge orphaned conhost and defunct shell processes to prevent ConPTY handle pool wedging
+    if (process.platform === 'win32') {
+      try {
+        const { exec } = require('child_process');
+        const scavengeCmd = 'powershell.exe -NoProfile -NoLogo -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \\"Name = \'conhost.exe\'\\" | Where-Object { $p = Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue; -not $p } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
+        exec(scavengeCmd, { windowsHide: true, timeout: 5000 }, () => {});
+      } catch (_) {}
     }
   } catch (_) {}
 }
