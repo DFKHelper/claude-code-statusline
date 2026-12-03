@@ -24,11 +24,10 @@
 // copilot.exe's own output, statusline.js's colors flow through this same
 // pipeline automatically when copilot is launched via this wrapper.
 
-const pty = require('node-pty');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const {
   pruneOldInstanceHistoryFiles,
@@ -490,27 +489,32 @@ function runPeriodicCopilotMaintenance(instanceId = null, now = () => Date.now()
   } catch (_) {}
 }
 
-/**
- * Resolves the currently configured default model from local or user settings.json.
- * Checks project-level .github/copilot/settings.json or .copilot/settings.json first,
- * then falls back to user-level ~/.copilot/settings.json.
- */
-function resolveConfiguredModel(cwd) {
+function resolveConfiguredSetting(cwd, key) {
   try {
     const candidates = [];
     if (cwd) {
       candidates.push(path.join(cwd, '.github', 'copilot', 'settings.json'));
       candidates.push(path.join(cwd, '.copilot', 'settings.json'));
     }
+    if (process.env.COPILOT_CONFIG_DIR) {
+      candidates.push(path.join(process.env.COPILOT_CONFIG_DIR, 'settings.json'));
+    }
+    if (process.env.COPILOT_HOME) {
+      candidates.push(path.join(process.env.COPILOT_HOME, 'settings.json'));
+    }
     candidates.push(path.join(os.homedir(), '.copilot', 'settings.json'));
 
+    const seen = new Set();
     for (const cand of candidates) {
-      if (fs.existsSync(cand)) {
-        const raw = fs.readFileSync(cand, 'utf8');
+      const normalized = path.resolve(cand);
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      if (fs.existsSync(normalized)) {
+        const raw = fs.readFileSync(normalized, 'utf8');
         const cleaned = raw.replace(/^\s*\/\/.*$/gm, '').trim();
         const parsed = JSON.parse(cleaned);
-        if (parsed && typeof parsed.model === 'string' && parsed.model.trim()) {
-          return parsed.model.trim();
+        if (parsed && typeof parsed[key] === 'string' && parsed[key].trim()) {
+          return parsed[key].trim();
         }
       }
     }
@@ -518,37 +522,49 @@ function resolveConfiguredModel(cwd) {
   return null;
 }
 
-if (require.main === module) {
-  const cols = process.stdout.columns || 120;
-  const rows = process.stdout.rows || 30;
+/**
+ * Resolves the currently configured default model from local or user settings.json.
+ * Checks project-level .github/copilot/settings.json or .copilot/settings.json first,
+ * then falls back to COPILOT_CONFIG_DIR / COPILOT_HOME / ~/.copilot/settings.json.
+ */
+function resolveConfiguredModel(cwd) {
+  return resolveConfiguredSetting(cwd, 'model');
+}
 
+/**
+ * Resolves the currently configured session reasoning effort (effortLevel) from
+ * local or user settings.json. Deliberately does not read planEffortLevel.
+ */
+function resolveConfiguredEffort(cwd) {
+  return resolveConfiguredSetting(cwd, 'effortLevel');
+}
+
+if (require.main === module) {
   const copilotEntrypoint = resolveCopilotEntrypoint(REAL_COPILOT);
   const historyPreloadPath = path.join(__dirname, 'copilot-history-isolation.cjs');
+  const hcPreloadPath = path.join(__dirname, 'copilot-hc-preload.cjs');
   const historyInstanceId = `copilot-hc-${process.pid}-${randomUUID()}`;
 
   let child = null;
-  let tail = '';
-  const MAX_SEQ_LEN = 40;
-  let rewriteState = createRewriteState();
+  let cleanedUp = false;
 
   function startChild(args, cwd) {
-    tail = '';
-    rewriteState = createRewriteState();
     sanitizeManagedSettingsCache();
 
-    child = pty.spawn(process.execPath, [
+    child = spawn(process.execPath, [
       '--require',
       historyPreloadPath,
+      '--require',
+      hcPreloadPath,
       copilotEntrypoint,
       ...args,
     ], {
-      name: process.env.TERM || 'xterm-256color',
-      cols: process.stdout.columns || cols,
-      rows: process.stdout.rows || rows,
       cwd: cwd || process.cwd(),
+      stdio: 'inherit',
       env: {
         ...process.env,
         COPILOT_SUPERVISED: '1',
+        COPILOT_HC_PRELOAD: '1',
         COPILOT_HISTORY_INSTANCE_ID: historyInstanceId,
         COPILOT_HISTORY_PRELOAD: '1',
         COPILOT_LOADER_PID: String(process.pid),
@@ -556,40 +572,14 @@ if (require.main === module) {
       },
     });
 
-    child.onData(data => {
-      // Intercept and auto-respond to terminal color/theme queries from Copilot CLI
-      // so it never blocks waiting for the outer terminal or falls back to native OS light theme.
-      if (data.includes('\x1b[?996n')) {
-        child.write('\x1b[?997;1n');
-      }
-      if (/\x1b\]11;\?(\x07|\x1b\\)/.test(data)) {
-        child.write('\x1b]11;rgb:0000/0000/0000\x1b\\');
-      }
-      if (/\x1b\]10;\?(\x07|\x1b\\)/.test(data)) {
-        child.write('\x1b]10;rgb:ffff/ffff/ffff\x1b\\');
-      }
-
-      // Filter out query sequences from outer terminal forwarding
-      const filtered = data
-        .replace(/\x1b\[\?996n/g, '')
-        .replace(/\x1b\]11;\?(\x07|\x1b\\)/g, '')
-        .replace(/\x1b\]10;\?(\x07|\x1b\\)/g, '');
-
-      if (!filtered) return;
-
-      const combined = tail + filtered;
-      const lastEsc = combined.lastIndexOf('\x1b');
-      let toProcess = combined;
-      let newTail = '';
-      if (lastEsc !== -1 && combined.length - lastEsc < MAX_SEQ_LEN && !combined.slice(lastEsc).includes('m')) {
-        toProcess = combined.slice(0, lastEsc);
-        newTail = combined.slice(lastEsc);
-      }
-      tail = newTail;
-      process.stdout.write(rewriteOsc(rewrite(toProcess, rewriteState)));
+    child.once('error', (err) => {
+      console.error(`[copilot-hc] failed to launch Copilot CLI: ${err.message}`);
+      cleanup();
+      process.exit(1);
     });
 
-    child.onExit(({ exitCode }) => {
+    child.once('exit', (exitCode, signal) => {
+      child = null;
       if (exitCode === 75) {
         // Supervised /restart requested by Copilot CLI
         const restartFile = path.join(os.homedir(), '.copilot', 'restart', `${process.pid}.json`);
@@ -615,8 +605,8 @@ if (require.main === module) {
         return;
       }
 
-      if (tail) process.stdout.write(rewriteOsc(rewrite(tail, rewriteState)));
-      process.exit(exitCode);
+      cleanup();
+      process.exit(exitCode ?? (signal ? 1 : 0));
     });
   }
 
@@ -624,11 +614,17 @@ if (require.main === module) {
   const isHelpOrVersion = rawCliArgs.some(a => ['-h', '--help', '-v', '--version', 'version', 'help'].includes(a));
   const hasAgentFlag = rawCliArgs.includes('--agent');
   const hasModelFlag = rawCliArgs.some(a => a === '--model' || a.startsWith('--model='));
+  const hasEffortFlag = rawCliArgs.some(a =>
+    a === '--reasoning-effort' || a.startsWith('--reasoning-effort=') ||
+    a === '--effort' || a.startsWith('--effort=')
+  );
   const configuredModel = (!hasModelFlag && !isHelpOrVersion) ? resolveConfiguredModel(process.cwd()) : null;
+  const configuredEffort = (!hasEffortFlag && !isHelpOrVersion) ? resolveConfiguredEffort(process.cwd()) : null;
 
   const initialCliArgs = [
     ...(!hasAgentFlag && !isHelpOrVersion ? ['--agent', 'orchestrator'] : []),
     ...(configuredModel ? ['--model', configuredModel] : []),
+    ...(configuredEffort ? ['--reasoning-effort', configuredEffort] : []),
     ...rawCliArgs,
   ];
   startChild(initialCliArgs, process.cwd());
@@ -642,32 +638,20 @@ if (require.main === module) {
   }, 30000);
   if (sanitizeTimer.unref) sanitizeTimer.unref();
 
-  if (process.stdin.isTTY) process.stdin.setRawMode(true);
-  process.stdin.resume();
-  process.stdin.on('data', d => {
-    if (child) child.write(d.toString('utf8'));
-  });
-
-  process.stdout.on('resize', () => {
-    if (child) child.resize(process.stdout.columns || cols, process.stdout.rows || rows);
-  });
-
-  process.stdin.on('end', () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.stdin.on('close', () => {
-    cleanup();
-    process.exit(0);
-  });
-
   function cleanup() {
+    if (cleanedUp) return;
+    cleanedUp = true;
     try { clearInterval(sanitizeTimer); } catch (_) {}
-    try { if (child) child.kill(); } catch (_) {}
-    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    try { if (child && !child.killed) child.kill(); } catch (_) {}
+    try {
+      if (process.stdin && process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
+        process.stdin.setRawMode(false);
+      }
+    } catch (_) {}
   }
 
-  process.on('SIGINT', () => { cleanup(); process.exit(0); });
+  // Child inherits the live TTY directly; let it handle Ctrl+C (SIGINT) itself.
+  process.on('SIGINT', () => {});
   process.on('SIGTERM', () => { cleanup(); process.exit(0); });
   process.on('SIGHUP', () => { cleanup(); process.exit(0); });
   process.on('exit', () => cleanup());
@@ -682,5 +666,6 @@ module.exports = {
   rewriteOsc,
   sanitizeManagedSettingsCache,
   resolveConfiguredModel,
+  resolveConfiguredEffort,
   runPeriodicCopilotMaintenance,
 };

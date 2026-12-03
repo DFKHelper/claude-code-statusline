@@ -175,8 +175,8 @@ function analyzeModule(filePath) {
   // 3. Infer Architectural Role
   let category = 'Domain Core';
   if (relPath.includes('copilot-hc')) {
-    category = 'PTY Proxy / Terminal Filter';
-    if (!purpose) purpose = 'High-contrast/neon terminal proxy wrapping copilot.exe via node-pty';
+    category = 'Terminal Proxy / Filter';
+    if (!purpose) purpose = 'High-contrast/neon terminal filter and preload for Copilot CLI';
   } else if (relPath.includes('statusline.js')) {
     category = 'CLI / Status Line Generator';
     if (!purpose) purpose = 'Dual-compatible status line renderer for Claude Code and Copilot CLI';

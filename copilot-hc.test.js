@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createRewriteState, rewrite, rewriteOsc, sanitizeManagedSettingsCache, resolveConfiguredModel } = require('./copilot-hc.js');
+const { createRewriteState, rewrite, rewriteOsc, sanitizeManagedSettingsCache, resolveConfiguredModel, resolveConfiguredEffort } = require('./copilot-hc.js');
 
 const ESC = String.fromCharCode(27);
 
@@ -130,6 +130,21 @@ test('resolveConfiguredModel reads model from settings.json and tolerates commen
 
     const model = resolveConfiguredModel(tmpDir);
     assert.equal(model, 'claude-sonnet-4.6');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveConfiguredEffort reads effortLevel from settings.json and ignores planEffortLevel', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-effort-test-'));
+  try {
+    const copilotDir = path.join(tmpDir, '.copilot');
+    fs.mkdirSync(copilotDir, { recursive: true });
+    const settingsFile = path.join(copilotDir, 'settings.json');
+    const content = '// User configuration\n{\n  "model": "gemini-4-neon",\n  "planEffortLevel": "medium",\n  "effortLevel": "low"\n}\n';
+    fs.writeFileSync(settingsFile, content, 'utf8');
+
+    assert.equal(resolveConfiguredEffort(tmpDir), 'low');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -463,4 +478,93 @@ test('maintenance keeps the active history fresh and prunes only stale wrapper h
     os.homedir = originalHomedir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('copilot-hc-preload: strips theme queries, replies, preserves partial ESC tail, and honors write callbacks', async () => {
+  const { createStreamFilter, wrapWriteStream } = require('./copilot-hc-preload.cjs');
+
+  const replies = [];
+  const filter = createStreamFilter({ onQueryReply: (r) => replies.push(r) });
+
+  // Theme queries are stripped and trigger dark-theme replies
+  const stripped = filter.processChunk('\x1b[?996n\x1b]11;?\x07\x1b]10;?\x1b\\');
+  assert.equal(stripped, '');
+  assert.deepEqual(replies, [
+    '\x1b[?997;1n',
+    '\x1b]11;rgb:0000/0000/0000\x1b\\',
+    '\x1b]10;rgb:ffff/ffff/ffff\x1b\\',
+  ]);
+
+  // Partial escape sequence carried across writes and flushed cleanly
+  const part1 = filter.processChunk('hello\x1b[38;2;145');
+  assert.equal(part1, 'hello');
+  const part2 = filter.processChunk(';152;161mworld');
+  assert.ok(part2.includes('world'));
+  assert.ok(part2.includes('\x1b[38;2;'));
+  assert.equal(filter.flushTail(), '');
+
+  // Remaining tail flushes on exit
+  assert.equal(filter.processChunk('ok\x1b[38'), 'ok');
+  assert.equal(filter.flushTail(), '\x1b[38');
+
+  // Theme queries split across writes are also matched, stripped, and answered
+  const splitReplies = [];
+  const splitFilter = createStreamFilter({ onQueryReply: (r) => splitReplies.push(r) });
+  assert.equal(splitFilter.processChunk('pre\x1b]11;'), 'pre');
+  assert.equal(splitFilter.processChunk('?\x07post'), 'post');
+  assert.deepEqual(splitReplies, ['\x1b]11;rgb:0000/0000/0000\x1b\\']);
+
+  // wrapWriteStream preserves split multibyte UTF-8 characters across Buffer writes
+  const utf8Writes = [];
+  const utf8Stream = {
+    write(chunk, _enc, cb) {
+      utf8Writes.push(chunk);
+      if (cb) cb();
+      return true;
+    },
+  };
+  wrapWriteStream(utf8Stream, createStreamFilter({ onQueryReply: () => {} }));
+  const rocket = Buffer.from('🚀', 'utf8');
+  utf8Stream.write(rocket.subarray(0, 2));
+  utf8Stream.write(rocket.subarray(2));
+  assert.equal(utf8Writes.join(''), '🚀');
+
+  // wrapWriteStream invokes callback even when chunk is fully stripped and preserves return value
+  const writes = [];
+  const fakeStream = {
+    write(chunk, _enc, cb) {
+      writes.push(chunk);
+      if (cb) cb();
+      return false;
+    },
+  };
+  wrapWriteStream(fakeStream, createStreamFilter({ onQueryReply: () => {} }));
+
+  let strippedCbCalled = false;
+  const strippedRet = fakeStream.write('\x1b[?996n', () => {
+    strippedCbCalled = true;
+  });
+  assert.equal(strippedRet, true);
+  await new Promise((r) => process.nextTick(r));
+  assert.equal(strippedCbCalled, true);
+  assert.equal(writes.length, 0);
+
+  let dataCbCalled = false;
+  const dataRet = fakeStream.write(Buffer.from('hi'), () => {
+    dataCbCalled = true;
+  });
+  assert.equal(dataRet, false, 'must preserve underlying backpressure boolean');
+  assert.equal(dataCbCalled, true);
+  assert.deepEqual(writes, ['hi']);
+
+  // Uint8Array chunks must decode as bytes, not comma-joined numbers, and stripped writes preserve writableNeedDrain
+  fakeStream.write(new Uint8Array([104, 105, 33]));
+  assert.equal(writes[writes.length - 1], 'hi!');
+
+  fakeStream.writableNeedDrain = true;
+  assert.equal(
+    fakeStream.write('\x1b[?996n'),
+    false,
+    'stripped write must preserve active writableNeedDrain backpressure'
+  );
 });
