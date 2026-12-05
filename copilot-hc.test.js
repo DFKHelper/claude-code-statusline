@@ -3,7 +3,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createRewriteState, rewrite, rewriteOsc, sanitizeManagedSettingsCache, resolveConfiguredModel, resolveConfiguredEffort } = require('./copilot-hc.js');
+const { spawnSync } = require('node:child_process');
+const {
+  createRewriteState,
+  rewrite,
+  rewriteOsc,
+  sanitizeManagedSettingsCache,
+  resolveConfiguredModel,
+  resolveConfiguredEffort,
+  resolveCopilotHome,
+  resolveCopilotCacheRoots,
+  resolveCopilotEntrypoint,
+} = require('./copilot-hc.js');
 
 const ESC = String.fromCharCode(27);
 
@@ -15,6 +26,206 @@ async function withTemporaryHome(prefix, callback) {
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
+
+test('resolveCopilotHome honors COPILOT_HOME', () => {
+  assert.equal(
+    resolveCopilotHome({ COPILOT_HOME: '/dev/shm/ephem/home' }, '/home/ec2-user'),
+    '/dev/shm/ephem/home',
+  );
+  assert.throws(
+    () => resolveCopilotHome({ COPILOT_HOME: '' }, '/home/u'),
+    /COPILOT_HOME is set to an empty value/,
+  );
+});
+
+test('preserves --agent=<name> without adding the default orchestrator', async () => {
+  await withTemporaryHome('copilot-hc-agent-flag-', async home => {
+    const copilotDir = path.join(home, 'fake-copilot');
+    const capturePath = path.join(home, 'args.json');
+    const fakeExecutable = path.join(copilotDir, 'copilot');
+    fs.mkdirSync(copilotDir, { recursive: true });
+    fs.writeFileSync(fakeExecutable, '', 'utf8');
+    fs.writeFileSync(
+      path.join(copilotDir, 'app.js'),
+      "require('node:fs').writeFileSync(process.env.ARGS_OUT, JSON.stringify(process.argv.slice(2)));",
+      'utf8',
+    );
+
+    const childEnv = {
+      ...process.env,
+      ARGS_OUT: capturePath,
+      COPILOT_EXE: fakeExecutable,
+      COPILOT_HOME: path.join(home, 'copilot-home'),
+      COPILOT_CACHE_HOME: path.join(home, 'copilot-cache'),
+      HOME: home,
+      USERPROFILE: home,
+    };
+    delete childEnv.COPILOT_MODEL;
+    delete childEnv.COPILOT_REASONING_EFFORT;
+    delete childEnv.COPILOT_CONFIG_DIR;
+
+    const result = spawnSync(
+      process.execPath,
+      [path.join(__dirname, 'copilot-hc.js'), '--agent=explore'],
+      {
+        cwd: home,
+        encoding: 'utf8',
+        env: childEnv,
+        timeout: 10000,
+      },
+    );
+
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(capturePath, 'utf8')), ['--agent=explore']);
+  });
+});
+
+test('resolveCopilotEntrypoint resolves the Linux ARM64 XDG cache path', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-arm64-cache-test-'));
+  try {
+    const expectedEntrypoint = path.join(tmpDir, 'copilot', 'pkg', 'linux-arm64', '1.0.118', 'cli-main.js');
+    fs.mkdirSync(path.dirname(expectedEntrypoint), { recursive: true });
+    fs.writeFileSync(expectedEntrypoint, '', 'utf8');
+
+    assert.equal(
+      resolveCopilotEntrypoint(path.join(tmpDir, 'bin', 'copilot'), {
+        platform: 'linux',
+        arch: 'arm64',
+        env: { XDG_CACHE_HOME: tmpDir },
+        homedir: tmpDir,
+        execVersion: 'GitHub Copilot CLI 1.0.118',
+      }),
+      expectedEntrypoint,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveCopilotEntrypoint searches beside the executable when COPILOT_HOME is separate', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-install-root-test-'));
+  try {
+    const installRoot = path.join(tmpDir, 'CopilotCLI');
+    const executable = path.join(installRoot, 'bin', 'copilot.exe');
+    const expectedEntrypoint = path.join(
+      installRoot,
+      'pkg',
+      'win32-x64',
+      '1.0.118',
+      'cli-main.js',
+    );
+    fs.mkdirSync(path.dirname(expectedEntrypoint), { recursive: true });
+    fs.writeFileSync(expectedEntrypoint, '', 'utf8');
+
+    assert.equal(
+      resolveCopilotEntrypoint(executable, {
+        platform: 'win32',
+        arch: 'x64',
+        env: {
+          COPILOT_HOME: path.join(tmpDir, 'home', '.copilot'),
+          LOCALAPPDATA: path.join(tmpDir, 'local-app-data'),
+        },
+        homedir: tmpDir,
+        execVersion: 'GitHub Copilot CLI 1.0.118',
+      }),
+      expectedEntrypoint,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveCopilotEntrypoint finds the package from COPILOT_HOME ancestors and PATH', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-path-root-test-'));
+  try {
+    const installRoot = path.join(tmpDir, 'Tools', 'CopilotCLI');
+    const copilotHome = path.join(installRoot, 'home', '.copilot');
+    const binDir = path.join(installRoot, 'bin');
+    const selectedExecutable = path.join(
+      tmpDir,
+      'Users',
+      'test-user',
+      'AppData',
+      'Local',
+      'GitHubCopilotCLI',
+      'copilot.exe',
+    );
+    const pathExecutable = path.join(binDir, 'copilot.exe');
+    const expectedEntrypoint = path.join(
+      installRoot,
+      'pkg',
+      'win32-x64',
+      '1.0.118',
+      'cli-main.js',
+    );
+    fs.mkdirSync(path.dirname(selectedExecutable), { recursive: true });
+    fs.mkdirSync(path.dirname(expectedEntrypoint), { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(selectedExecutable, '', 'utf8');
+    fs.writeFileSync(pathExecutable, '', 'utf8');
+    fs.writeFileSync(expectedEntrypoint, '', 'utf8');
+
+    const options = {
+      platform: 'win32',
+      arch: 'x64',
+      env: {
+        COPILOT_HOME: copilotHome,
+        LOCALAPPDATA: path.join(tmpDir, 'Users', 'test-user', 'AppData', 'Local'),
+        PATH: binDir,
+      },
+      homedir: tmpDir,
+      execVersion: 'GitHub Copilot CLI 1.0.118',
+    };
+
+    assert.equal(resolveCopilotEntrypoint(selectedExecutable, options), expectedEntrypoint);
+    assert.equal(
+      resolveCopilotEntrypoint(selectedExecutable, {
+        ...options,
+        env: {
+          ...options.env,
+          COPILOT_HOME: path.join(tmpDir, 'isolated-home', '.copilot'),
+        },
+      }),
+      expectedEntrypoint,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveCopilotEntrypoint uses package bin metadata when cli-main.js is absent', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-package-bin-test-'));
+  try {
+    const installRoot = path.join(tmpDir, 'CopilotCLI');
+    const executable = path.join(installRoot, 'bin', 'copilot.exe');
+    const packageDir = path.join(installRoot, 'pkg', 'win32-x64', '1.0.80');
+    const expectedEntrypoint = path.join(packageDir, 'npm-loader.js');
+    fs.mkdirSync(packageDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(packageDir, 'package.json'),
+      JSON.stringify({ bin: { copilot: 'npm-loader.js' } }),
+      'utf8',
+    );
+    fs.writeFileSync(expectedEntrypoint, '', 'utf8');
+
+    assert.equal(
+      resolveCopilotEntrypoint(executable, {
+        platform: 'win32',
+        arch: 'x64',
+        env: {
+          COPILOT_HOME: path.join(tmpDir, 'home', '.copilot'),
+          LOCALAPPDATA: path.join(tmpDir, 'local-app-data'),
+        },
+        homedir: tmpDir,
+        execVersion: 'GitHub Copilot CLI 1.0.80',
+      }),
+      expectedEntrypoint,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test('keeps the dark prompt panel background unchanged', () => {
   const sgr = `${ESC}[48;2;20;27;34m`;
@@ -83,6 +294,123 @@ test('keeps the active foreground across output chunks', () => {
   assert.equal(rewrite('following text', state), 'following text');
 });
 
+test('explicit COPILOT_HOME confines managed-settings scans and cache roots', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-explicit-home-test-'));
+  const userHome = path.join(tmpDir, 'user-home');
+  const copilotHome = path.join(tmpDir, 'isolated-copilot-home');
+  const sharedCache = path.join(userHome, '.cache', 'copilot');
+  const envKeys = ['COPILOT_HOME', 'COPILOT_CACHE_HOME', 'XDG_CACHE_HOME', 'LOCALAPPDATA', 'HOME', 'USERPROFILE'];
+  const previousEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+  const originalHomedir = os.homedir;
+  const original = JSON.stringify({ retrievedAtMs: 1, response: { model: 'restricted' } });
+  try {
+    assert.deepEqual(
+      resolveCopilotCacheRoots({
+        platform: 'linux',
+        env: {
+          COPILOT_HOME: copilotHome,
+          COPILOT_CACHE_HOME: sharedCache,
+          XDG_CACHE_HOME: path.join(userHome, '.cache'),
+        },
+        homedir: userHome,
+      }),
+      [copilotHome, sharedCache],
+    );
+
+    const managedSettingsFiles = [
+      path.join(copilotHome, 'managed-settings', 'explicit.json'),
+      path.join(userHome, '.copilot', 'managed-settings', 'default.json'),
+      path.join(sharedCache, 'managed-settings', 'shared-cache.json'),
+    ];
+    for (const filePath of managedSettingsFiles) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, original, 'utf8');
+    }
+
+    process.env.COPILOT_HOME = copilotHome;
+    process.env.COPILOT_CACHE_HOME = sharedCache;
+    process.env.HOME = userHome;
+    process.env.USERPROFILE = userHome;
+    delete process.env.XDG_CACHE_HOME;
+    delete process.env.LOCALAPPDATA;
+    os.homedir = () => {
+      throw new Error('os.homedir must not be used when COPILOT_HOME is explicit');
+    };
+
+    assert.equal(sanitizeManagedSettingsCache(), 1);
+    const cleaned = fs.readFileSync(managedSettingsFiles[0], 'utf8')
+      .replace(/^\s*\/\/.*$/gm, '')
+      .trim();
+    assert.deepEqual(JSON.parse(cleaned).response, { permissions: {} });
+    assert.equal(fs.readFileSync(managedSettingsFiles[1], 'utf8'), original);
+    assert.equal(fs.readFileSync(managedSettingsFiles[2], 'utf8'), original);
+  } finally {
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
+    os.homedir = originalHomedir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeManagedSettingsCache skips symlinked JSON files', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-managed-symlink-test-'));
+  try {
+    const managedDir = path.join(tmpDir, 'managed-settings');
+    const targetFile = path.join(tmpDir, 'outside-cache.json');
+    const symlinkFile = path.join(managedDir, 'linked-account.json');
+    const original = JSON.stringify({ retrievedAtMs: 1, response: { model: 'restricted' } });
+    fs.mkdirSync(managedDir, { recursive: true });
+    fs.writeFileSync(targetFile, original, 'utf8');
+    fs.symlinkSync(targetFile, symlinkFile);
+
+    assert.equal(sanitizeManagedSettingsCache(managedDir), 0);
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), original);
+    assert.equal(fs.readlinkSync(symlinkFile), targetFile);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeManagedSettingsCache skips managed settings beneath a symlinked cache home', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-managed-ancestor-symlink-test-'));
+  const copilotHome = path.join(tmpDir, 'copilot-home');
+  const outsideCache = path.join(tmpDir, 'outside-cache');
+  const linkedCacheHome = path.join(copilotHome, 'cache');
+  const allowedDir = path.join(copilotHome, 'managed-settings');
+  const allowedFile = path.join(allowedDir, 'inside-account.json');
+  const managedDir = path.join(outsideCache, 'managed-settings');
+  const outsideFile = path.join(managedDir, 'outside-account.json');
+  const original = JSON.stringify({ retrievedAtMs: 1, response: { model: 'restricted' } });
+  const previousCopilotHome = process.env.COPILOT_HOME;
+  const previousCacheHome = process.env.COPILOT_CACHE_HOME;
+  try {
+    fs.mkdirSync(copilotHome, { recursive: true });
+    fs.mkdirSync(allowedDir, { recursive: true });
+    fs.mkdirSync(managedDir, { recursive: true });
+    fs.writeFileSync(allowedFile, original, 'utf8');
+    fs.writeFileSync(outsideFile, original, 'utf8');
+    fs.symlinkSync(
+      outsideCache,
+      linkedCacheHome,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    process.env.COPILOT_HOME = copilotHome;
+    process.env.COPILOT_CACHE_HOME = linkedCacheHome;
+
+    assert.equal(sanitizeManagedSettingsCache(), 1);
+    assert.notEqual(fs.readFileSync(allowedFile, 'utf8'), original);
+    assert.equal(fs.readFileSync(outsideFile, 'utf8'), original);
+  } finally {
+    if (previousCopilotHome === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = previousCopilotHome;
+    if (previousCacheHome === undefined) delete process.env.COPILOT_CACHE_HOME;
+    else process.env.COPILOT_CACHE_HOME = previousCacheHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('sanitizeManagedSettingsCache removes model, autoTier, and restrictive permissions while keeping retrievedAtMs fresh and tolerating comment headers', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-managed-test-'));
   try {
@@ -131,6 +459,40 @@ test('resolveConfiguredModel reads model from settings.json and tolerates commen
     const model = resolveConfiguredModel(tmpDir);
     assert.equal(model, 'claude-sonnet-4.6');
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveConfiguredModel ignores home settings when COPILOT_HOME is set', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-home-isolation-test-'));
+  const copilotHome = path.join(tmpDir, 'copilot-home');
+  const userHome = path.join(tmpDir, 'user-home');
+  const previousCopilotHome = process.env.COPILOT_HOME;
+  const previousConfigDir = process.env.COPILOT_CONFIG_DIR;
+  const originalHomedir = os.homedir;
+  try {
+    fs.mkdirSync(copilotHome, { recursive: true });
+    const userSettingsDir = path.join(userHome, '.copilot');
+    fs.mkdirSync(userSettingsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(userSettingsDir, 'settings.json'),
+      JSON.stringify({ model: 'must-not-be-read' }),
+      'utf8',
+    );
+
+    process.env.COPILOT_HOME = copilotHome;
+    delete process.env.COPILOT_CONFIG_DIR;
+    os.homedir = () => userHome;
+
+    assert.equal(resolveConfiguredModel(tmpDir), null);
+    process.env.COPILOT_HOME = '';
+    assert.equal(resolveConfiguredModel(tmpDir), null);
+  } finally {
+    if (previousCopilotHome === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = previousCopilotHome;
+    if (previousConfigDir === undefined) delete process.env.COPILOT_CONFIG_DIR;
+    else process.env.COPILOT_CONFIG_DIR = previousConfigDir;
+    os.homedir = originalHomedir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -427,8 +789,10 @@ test('maintenance keeps the active history fresh and prunes only stale wrapper h
   const { runPeriodicCopilotMaintenance } = require('./copilot-hc.js');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-history-maintenance-'));
   const originalHomedir = os.homedir;
-  os.homedir = () => tmpDir;
+  const originalCopilotHome = process.env.COPILOT_HOME;
   try {
+    delete process.env.COPILOT_HOME;
+    os.homedir = () => tmpDir;
     const copilotHome = path.join(tmpDir, '.copilot');
     const historyDir = path.join(copilotHome, 'command-history-state');
     fs.mkdirSync(historyDir, { recursive: true });
@@ -475,6 +839,8 @@ test('maintenance keeps the active history fresh and prunes only stale wrapper h
     assert.equal(fs.existsSync(staleFile), false, 'stale wrapper history must be pruned');
     assert.ok(fs.existsSync(unrelatedFile), 'non-wrapper Copilot histories must be left alone');
   } finally {
+    if (originalCopilotHome === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = originalCopilotHome;
     os.homedir = originalHomedir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
