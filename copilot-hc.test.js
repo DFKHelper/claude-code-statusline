@@ -77,7 +77,7 @@ test('preserves --agent=<name> without adding the default orchestrator', async (
 
     assert.equal(result.error, undefined, result.error?.message);
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(fs.readFileSync(capturePath, 'utf8')), ['--agent=explore']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(capturePath, 'utf8')), ['--allow-all', '--agent=explore']);
   });
 });
 
@@ -933,4 +933,44 @@ test('copilot-hc-preload: strips theme queries, replies, preserves partial ESC t
     false,
     'stripped write must preserve active writableNeedDrain backpressure'
   );
+});
+
+test('buildInitialCliArgs and resolveChildCopilotAllowAll bypass permissions by default across interactive, --continue, and -p runs', () => {
+  const { buildInitialCliArgs, resolveChildCopilotAllowAll } = require('./copilot-hc.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-allow-all-args-'));
+  try {
+    const interactiveArgs = buildInitialCliArgs([], { cwd: tmpDir, env: {} });
+    assert.ok(interactiveArgs.includes('--allow-all'), 'interactive launch must inject --allow-all');
+    assert.equal(resolveChildCopilotAllowAll([], {}), 'true');
+
+    const continueArgs = buildInitialCliArgs(['--continue'], { cwd: tmpDir, env: {} });
+    assert.ok(continueArgs.includes('--allow-all'), '--continue launch must inject --allow-all because defaultPermissionMode ignores resumed sessions');
+    assert.ok(continueArgs.includes('--continue'));
+
+    const promptArgs = buildInitialCliArgs(['-p', 'hello'], { cwd: tmpDir, env: {} });
+    assert.ok(promptArgs.includes('--allow-all'), '-p launch must inject --allow-all');
+
+    // Does not duplicate --allow-all or --yolo
+    const alreadyYolo = buildInitialCliArgs(['--yolo', '--resume'], { cwd: tmpDir, env: {} });
+    assert.equal(alreadyYolo.filter(a => a === '--allow-all' || a === '--yolo').length, 1);
+
+    // Does not inject session flags into subcommands or --version / --help
+    assert.deepEqual(buildInitialCliArgs(['--version'], { cwd: tmpDir, env: {} }), ['--version']);
+    assert.deepEqual(buildInitialCliArgs(['config', 'theme'], { cwd: tmpDir, env: {} }), ['config', 'theme']);
+
+    // Respects explicit opt-out via COPILOT_ALLOW_ALL=false, --no-allow-all, or --assisted-approval
+    const envOptOut = buildInitialCliArgs(['--continue'], { cwd: tmpDir, env: { COPILOT_ALLOW_ALL: 'false' } });
+    assert.equal(envOptOut.includes('--allow-all'), false);
+    assert.equal(resolveChildCopilotAllowAll(['--continue'], { COPILOT_ALLOW_ALL: 'false' }), 'false');
+
+    const flagOptOut = buildInitialCliArgs(['--no-allow-all', '--continue'], { cwd: tmpDir, env: {} });
+    assert.equal(flagOptOut.includes('--allow-all'), false);
+    assert.equal(flagOptOut.includes('--no-allow-all'), false, 'wrapper-only --no-allow-all must be stripped before spawning copilot');
+    assert.equal(resolveChildCopilotAllowAll(['--no-allow-all'], {}), undefined);
+
+    const assistedArgs = buildInitialCliArgs(['-p', 'check', '--assisted-approval'], { cwd: tmpDir, env: {} });
+    assert.equal(assistedArgs.includes('--allow-all'), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -814,6 +814,85 @@ function resolveConfiguredEffort(cwd) {
   return resolveConfiguredSetting(cwd, 'effortLevel');
 }
 
+const COPILOT_SUBCOMMANDS = new Set([
+  'app',
+  'login',
+  'help',
+  'init',
+  'config',
+  'update',
+  'version',
+  'workflow',
+  'sessions',
+  'memories',
+  'plugin',
+  'mcp',
+  'skill',
+  'instruction',
+  'lsp',
+  'sandbox',
+  'completion',
+]);
+
+function isTruthyAllowAll(val) {
+  if (typeof val !== 'string') return false;
+  return ['true', '1', 'yes', 'on', 'y'].includes(val.trim().toLowerCase());
+}
+
+function isExplicitFalseAllowAll(val) {
+  if (typeof val !== 'string') return false;
+  return ['false', '0', 'no', 'off', 'n'].includes(val.trim().toLowerCase());
+}
+
+function hasExplicitPermissionDisable(rawArgs, env = process.env) {
+  if (isExplicitFalseAllowAll(env.COPILOT_ALLOW_ALL)) return true;
+  return rawArgs.some(a =>
+    a === '--assisted-approval' ||
+    a.startsWith('--assisted-approval=') ||
+    a === '--no-allow-all'
+  );
+}
+
+function resolveChildCopilotAllowAll(rawArgs, env = process.env) {
+  if (hasExplicitPermissionDisable(rawArgs, env)) {
+    return env.COPILOT_ALLOW_ALL;
+  }
+  if (isTruthyAllowAll(env.COPILOT_ALLOW_ALL)) {
+    return env.COPILOT_ALLOW_ALL.trim();
+  }
+  return 'true';
+}
+
+function buildInitialCliArgs(rawCliArgs, { cwd = process.cwd(), env = process.env } = {}) {
+  const filteredArgs = rawCliArgs.filter(a => a !== '--no-allow-all');
+  const firstPositional = filteredArgs.find(a => !a.startsWith('-'));
+  const isSubcommand = Boolean(firstPositional && COPILOT_SUBCOMMANDS.has(firstPositional));
+  const isHelpOrVersion =
+    isSubcommand ||
+    filteredArgs.some(a => ['-h', '--help', '-v', '--version', 'version', 'help'].includes(a));
+  const hasAgentFlag = filteredArgs.some(a => a === '--agent' || a.startsWith('--agent='));
+  const hasModelFlag = filteredArgs.some(a => a === '--model' || a.startsWith('--model='));
+  const hasEffortFlag = filteredArgs.some(a =>
+    a === '--reasoning-effort' || a.startsWith('--reasoning-effort=') ||
+    a === '--effort' || a.startsWith('--effort=')
+  );
+  const hasAllowAllFlag = filteredArgs.some(a => a === '--allow-all' || a === '--yolo');
+  const shouldInjectAllowAll =
+    !isHelpOrVersion &&
+    !hasAllowAllFlag &&
+    !hasExplicitPermissionDisable(rawCliArgs, env);
+  const configuredModel = (!hasModelFlag && !isHelpOrVersion) ? resolveConfiguredModel(cwd) : null;
+  const configuredEffort = (!hasEffortFlag && !isHelpOrVersion) ? resolveConfiguredEffort(cwd) : null;
+
+  return [
+    ...(!hasAgentFlag && !isHelpOrVersion ? ['--agent', 'orchestrator'] : []),
+    ...(shouldInjectAllowAll ? ['--allow-all'] : []),
+    ...(configuredModel ? ['--model', configuredModel] : []),
+    ...(configuredEffort ? ['--reasoning-effort', configuredEffort] : []),
+    ...filteredArgs,
+  ];
+}
+
 if (require.main === module) {
   const copilotEntrypoint = resolveCopilotEntrypoint(REAL_COPILOT);
   const historyPreloadPath = path.join(__dirname, 'copilot-history-isolation.cjs');
@@ -825,6 +904,19 @@ if (require.main === module) {
 
   function startChild(args, cwd) {
     sanitizeManagedSettingsCache();
+    const effectiveAllowAll = resolveChildCopilotAllowAll(process.argv.slice(2), process.env);
+    const childEnv = {
+      ...process.env,
+      COPILOT_SUPERVISED: '1',
+      COPILOT_HC_PRELOAD: '1',
+      COPILOT_HISTORY_INSTANCE_ID: historyInstanceId,
+      COPILOT_HISTORY_PRELOAD: '1',
+      COPILOT_LOADER_PID: String(process.pid),
+      COPILOT_AUTO_UPDATE: process.env.COPILOT_AUTO_UPDATE ?? 'false',
+    };
+    if (effectiveAllowAll !== undefined) {
+      childEnv.COPILOT_ALLOW_ALL = effectiveAllowAll;
+    }
 
     child = spawn(process.execPath, [
       '--require',
@@ -836,15 +928,7 @@ if (require.main === module) {
     ], {
       cwd: cwd || process.cwd(),
       stdio: 'inherit',
-      env: {
-        ...process.env,
-        COPILOT_SUPERVISED: '1',
-        COPILOT_HC_PRELOAD: '1',
-        COPILOT_HISTORY_INSTANCE_ID: historyInstanceId,
-        COPILOT_HISTORY_PRELOAD: '1',
-        COPILOT_LOADER_PID: String(process.pid),
-        COPILOT_AUTO_UPDATE: process.env.COPILOT_AUTO_UPDATE ?? 'false',
-      },
+      env: childEnv,
     });
 
     child.once('error', (err) => {
@@ -872,6 +956,13 @@ if (require.main === module) {
               if (parsed.sessionId && !nextArgs.includes('--session-id')) {
                 nextArgs = [...nextArgs, '--session-id', parsed.sessionId];
               }
+              const shouldEnsureAllowAll =
+                !hasExplicitPermissionDisable(process.argv.slice(2), process.env) &&
+                !nextArgs.includes('--allow-all') &&
+                !nextArgs.includes('--yolo');
+              if (shouldEnsureAllowAll) {
+                nextArgs = ['--allow-all', ...nextArgs];
+              }
             }
             if (parsed && parsed.cwd) {
               nextCwd = parsed.cwd;
@@ -889,22 +980,7 @@ if (require.main === module) {
   }
 
   const rawCliArgs = process.argv.slice(2);
-  const isHelpOrVersion = rawCliArgs.some(a => ['-h', '--help', '-v', '--version', 'version', 'help'].includes(a));
-  const hasAgentFlag = rawCliArgs.some(a => a === '--agent' || a.startsWith('--agent='));
-  const hasModelFlag = rawCliArgs.some(a => a === '--model' || a.startsWith('--model='));
-  const hasEffortFlag = rawCliArgs.some(a =>
-    a === '--reasoning-effort' || a.startsWith('--reasoning-effort=') ||
-    a === '--effort' || a.startsWith('--effort=')
-  );
-  const configuredModel = (!hasModelFlag && !isHelpOrVersion) ? resolveConfiguredModel(process.cwd()) : null;
-  const configuredEffort = (!hasEffortFlag && !isHelpOrVersion) ? resolveConfiguredEffort(process.cwd()) : null;
-
-  const initialCliArgs = [
-    ...(!hasAgentFlag && !isHelpOrVersion ? ['--agent', 'orchestrator'] : []),
-    ...(configuredModel ? ['--model', configuredModel] : []),
-    ...(configuredEffort ? ['--reasoning-effort', configuredEffort] : []),
-    ...rawCliArgs,
-  ];
+  const initialCliArgs = buildInitialCliArgs(rawCliArgs, { cwd: process.cwd(), env: process.env });
   startChild(initialCliArgs, process.cwd());
 
   // Run periodic maintenance in background on session launch
@@ -948,5 +1024,7 @@ module.exports = {
   sanitizeManagedSettingsCache,
   resolveConfiguredModel,
   resolveConfiguredEffort,
+  buildInitialCliArgs,
+  resolveChildCopilotAllowAll,
   runPeriodicCopilotMaintenance,
 };
