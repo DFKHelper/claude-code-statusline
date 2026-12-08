@@ -27,7 +27,7 @@
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const {
   pruneOldInstanceHistoryFiles,
@@ -50,19 +50,19 @@ function resolveCopilotHome(env = process.env, homedir) {
     if (!raw) throw new Error('COPILOT_HOME is set to an empty value');
     return raw;
   }
-  return path.join(homedir ?? os.homedir(), '.copilot');
+  return path.join(homedir || os.homedir(), '.copilot');
 }
 
 function resolveCopilotCacheRoots(options = {}) {
   const { platform = process.platform, env = process.env, homedir } = options;
   const roots = [];
+  const effectiveHome = homedir || os.homedir();
   const hasExplicitCopilotHome = Object.prototype.hasOwnProperty.call(env, 'COPILOT_HOME');
   if (hasExplicitCopilotHome) {
     const copilotHome = resolveCopilotHome(env, homedir);
     roots.push(copilotHome);
     if (env.COPILOT_CACHE_HOME) roots.push(env.COPILOT_CACHE_HOME);
     if (platform === 'win32') {
-      const effectiveHome = homedir ?? os.homedir();
       const localAppData = env.LOCALAPPDATA || path.join(effectiveHome, 'AppData', 'Local');
       roots.push(path.join(localAppData, 'copilot'));
 
@@ -74,7 +74,6 @@ function resolveCopilotCacheRoots(options = {}) {
       }
     }
   } else {
-    const effectiveHome = homedir ?? os.homedir();
     if (env.COPILOT_CACHE_HOME) roots.push(env.COPILOT_CACHE_HOME);
     if (platform === 'win32') {
       const localAppData = env.LOCALAPPDATA || (effectiveHome && path.join(effectiveHome, 'AppData', 'Local'));
@@ -85,32 +84,308 @@ function resolveCopilotCacheRoots(options = {}) {
     }
   }
 
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || path.join(effectiveHome, 'AppData', 'Local');
+    const roamingAppData = env.APPDATA || path.join(effectiveHome, 'AppData', 'Roaming');
+    roots.push(
+      path.join(localAppData, 'GitHubCopilotCLI'),
+      path.join(roamingAppData, 'npm', 'node_modules', '@github', 'copilot'),
+    );
+  } else {
+    roots.push(
+      path.join(effectiveHome, '.copilot'),
+      path.join(effectiveHome, '.local', 'share', 'gh', 'copilot'),
+    );
+  }
+
   return [...new Set(roots)];
 }
 
-function findCopilotPathExecutables(options = {}) {
-  const { platform = process.platform, env = process.env } = options;
+function buildTrustedCopilotPathRoots(
+  env = process.env,
+  platform = process.platform,
+  homedir = os.homedir(),
+) {
+  const effectiveHome = homedir || os.homedir();
+  const roots = [effectiveHome];
+  const copilotHomeRoots = [];
+  if (platform === 'win32') {
+    const roamingAppData = env.APPDATA || path.join(effectiveHome, 'AppData', 'Roaming');
+    const localAppData = env.LOCALAPPDATA || path.join(effectiveHome, 'AppData', 'Local');
+    roots.push(
+      path.join(roamingAppData, 'npm'),
+      path.join(localAppData, 'GitHubCopilotCLI'),
+      path.join(localAppData, 'Microsoft', 'WinGet'),
+      path.join(localAppData, 'Programs'),
+      'C:\\Tools\\CopilotCLI',
+      'C:\\Tools',
+      'C:\\Program Files',
+      'C:\\Program Files (x86)',
+    );
+    const systemDrive = env.SystemDrive || env.SYSTEMDRIVE ||
+      process.env.SystemDrive || process.env.SYSTEMDRIVE;
+    const systemDriveRoot = systemDrive
+      ? path.win32.parse(`${String(systemDrive).replace(/[\\/]+$/, '')}\\`).root
+      : '';
+    for (const systemRoot of [
+      env.ProgramFiles,
+      env['ProgramFiles(x86)'],
+      env.ProgramW6432,
+    ]) {
+      if (
+        typeof systemRoot === 'string' &&
+        path.win32.isAbsolute(systemRoot) &&
+        systemDriveRoot &&
+        path.win32.parse(systemRoot).root.toLowerCase() === systemDriveRoot.toLowerCase()
+      ) {
+        roots.push(systemRoot);
+      }
+    }
+  } else {
+    roots.push('/usr', '/opt', '/bin', '/sbin', '/nix', '/snap', '/home/linuxbrew');
+  }
+  if (Object.prototype.hasOwnProperty.call(env, 'COPILOT_HOME')) {
+    const copilotHome = resolveCopilotHome(env, effectiveHome);
+    const copilotHomeParent = path.dirname(copilotHome);
+    roots.push(copilotHomeParent);
+    copilotHomeRoots.push(copilotHomeParent);
+    if (
+      path.basename(copilotHome).toLowerCase() === '.copilot' &&
+      path.basename(copilotHomeParent).toLowerCase() === 'home'
+    ) {
+      const installRoot = path.dirname(copilotHomeParent);
+      roots.push(installRoot);
+      copilotHomeRoots.push(installRoot);
+    }
+  }
+
+  const realpathSync = fs.realpathSync.native || fs.realpathSync;
+  const canonicalDirectory = root => {
+    if (typeof root !== 'string' || !path.isAbsolute(root) || !fs.existsSync(root)) return null;
+    try {
+      const canonicalRoot = realpathSync(root);
+      return fs.statSync(canonicalRoot).isDirectory() ? canonicalRoot : null;
+    } catch (error) {
+      if (!isExpectedCopilotPathError(error)) throw error;
+      return null;
+    }
+  };
+  const trustedRoots = roots.map(canonicalDirectory).filter(Boolean);
+  const canonicalHome = canonicalDirectory(effectiveHome);
+  const trustedCopilotHomeRoots = copilotHomeRoots.map(canonicalDirectory).filter(Boolean);
+  const excludedRoots = [
+    canonicalDirectory(path.join(effectiveHome, 'Downloads')),
+    canonicalDirectory(path.join(effectiveHome, 'Desktop')),
+  ].filter(Boolean);
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || path.join(effectiveHome, 'AppData', 'Local');
+    const localTemp = canonicalDirectory(path.join(localAppData, 'Temp'));
+    if (localTemp) excludedRoots.push(localTemp);
+  }
+
+  const temporaryRoots = [os.tmpdir(), env.TEMP, env.TMP];
+  if (platform !== 'win32') temporaryRoots.push('/tmp', '/var/tmp');
+  for (const temporaryRoot of temporaryRoots) {
+    const canonicalTemp = canonicalDirectory(temporaryRoot);
+    if (!canonicalTemp) continue;
+    const homeIsInTemp = canonicalHome && isPathWithinRoot(canonicalTemp, canonicalHome);
+    const copilotHomeIsInTemp = trustedCopilotHomeRoots.some(
+      root => isPathWithinRoot(canonicalTemp, root),
+    );
+    if (!homeIsInTemp && !copilotHomeIsInTemp) {
+      excludedRoots.push(canonicalTemp);
+    }
+  }
+  return {
+    trustedRoots: [...new Set(trustedRoots)],
+    excludedRoots: [...new Set(excludedRoots)],
+  };
+}
+
+function isPathWithinRoot(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function isTrustedCopilotPathCandidate(candidate, trustedRoots, excludedRoots) {
+  return trustedRoots.some(root => isPathWithinRoot(root, candidate)) &&
+    !excludedRoots.some(root => isPathWithinRoot(root, candidate));
+}
+
+function isExpectedCopilotPathError(error) {
+  return ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code);
+}
+
+function isExpectedCopilotCommandSearchError(error) {
+  return isExpectedCopilotPathError(error) || error.code === 'ETIMEDOUT' || error.status === 1;
+}
+
+function isCopilotCommandShim(candidate, platform) {
+  return platform === 'win32' && typeof candidate === 'string' &&
+    path.extname(candidate).toLowerCase() === '.cmd';
+}
+
+function hasExplicitCopilotPathSegment(candidateDirectory, env) {
+  if (!path.isAbsolute(candidateDirectory)) return false;
+
   const pathValue = env.PATH ?? env.Path ?? '';
-  const filenames = platform === 'win32' ? ['copilot.exe', 'copilot'] : ['copilot'];
+  if (typeof pathValue !== 'string') return false;
+
+  const realpathSync = fs.realpathSync.native || fs.realpathSync;
+  let canonicalDirectory;
+  try {
+    canonicalDirectory = realpathSync(candidateDirectory);
+  } catch (error) {
+    if (!isExpectedCopilotPathError(error)) throw error;
+    return false;
+  }
+
+  return pathValue.split(path.delimiter).some(segment => {
+    if (!segment || segment === '.' || segment === '..' || !path.isAbsolute(segment)) return false;
+    try {
+      return path.relative(realpathSync(segment), canonicalDirectory) === '';
+    } catch (error) {
+      if (!isExpectedCopilotPathError(error)) throw error;
+      return false;
+    }
+  });
+}
+
+function resolveTrustedCopilotFile(candidate, options = {}) {
+  const {
+    platform = process.platform,
+    env = process.env,
+    homedir = os.homedir(),
+    requirePathSegment = false,
+  } = options;
+  if (typeof candidate !== 'string' || !candidate.trim()) return '';
+
+  const candidatePath = candidate.trim();
+  if (
+    !path.isAbsolute(candidatePath) ||
+    path.basename(candidatePath).toLowerCase() === 'copilot-hc.js'
+  ) {
+    return '';
+  }
+
+  const realpathSync = fs.realpathSync.native || fs.realpathSync;
+  try {
+    const canonicalCandidate = realpathSync(candidatePath);
+    if (!fs.statSync(canonicalCandidate).isFile()) return '';
+    if (requirePathSegment && !hasExplicitCopilotPathSegment(path.dirname(candidatePath), env)) {
+      return '';
+    }
+    const { trustedRoots, excludedRoots } = buildTrustedCopilotPathRoots(env, platform, homedir);
+    return isTrustedCopilotPathCandidate(canonicalCandidate, trustedRoots, excludedRoots)
+      ? canonicalCandidate
+      : '';
+  } catch (error) {
+    if (!isExpectedCopilotPathError(error)) throw error;
+    return '';
+  }
+}
+
+function findCopilotPathExecutables(options = {}) {
+  const {
+    platform = process.platform,
+    env = process.env,
+    homedir = os.homedir(),
+    includeNpmShims = false,
+  } = options;
+  const pathValue = env.PATH ?? env.Path ?? '';
+  const filenames = platform === 'win32'
+    ? ['copilot.exe', 'copilot', ...(includeNpmShims ? ['copilot.cmd'] : [])]
+    : ['copilot'];
   const candidates = [];
-  for (const directory of pathValue.split(path.delimiter)) {
-    if (!directory) continue;
+  const pathDirectories = typeof pathValue === 'string' ? pathValue.split(path.delimiter) : [];
+  for (const directory of pathDirectories) {
+    if (!path.isAbsolute(directory)) continue;
     for (const filename of filenames) {
       const candidate = path.join(directory, filename);
-      if (
-        path.basename(candidate).toLowerCase() !== 'copilot-hc.js' &&
-        fs.existsSync(candidate)
-      ) {
-        candidates.push(candidate);
-      }
+      const canonicalCandidate = resolveTrustedCopilotFile(candidate, {
+        platform,
+        env,
+        homedir,
+        requirePathSegment: true,
+      });
+      if (canonicalCandidate) candidates.push(canonicalCandidate);
     }
   }
   return [...new Set(candidates)];
 }
 
-function copilotExecutableRoots(executable) {
+function copilotNpmPackageRoot(target) {
+  let directory = path.dirname(target);
+  while (true) {
+    if (
+      path.basename(directory).toLowerCase() === 'copilot' &&
+      path.basename(path.dirname(directory)).toLowerCase() === '@github' &&
+      path.basename(path.dirname(path.dirname(directory))).toLowerCase() === 'node_modules'
+    ) {
+      return directory;
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) return '';
+    directory = parent;
+  }
+}
+
+function resolveTrustedCopilotDirectory(candidate, { platform, env, homedir }) {
+  if (!candidate || !path.isAbsolute(candidate)) return '';
+
+  const realpathSync = fs.realpathSync.native || fs.realpathSync;
+  try {
+    const canonicalDirectory = realpathSync(candidate);
+    if (!fs.statSync(canonicalDirectory).isDirectory()) return '';
+    const { trustedRoots, excludedRoots } = buildTrustedCopilotPathRoots(env, platform, homedir);
+    return isTrustedCopilotPathCandidate(canonicalDirectory, trustedRoots, excludedRoots)
+      ? canonicalDirectory
+      : '';
+  } catch (error) {
+    if (!isExpectedCopilotPathError(error)) throw error;
+    return '';
+  }
+}
+
+function resolveCopilotNpmShimPackageRoot(executable, { platform, env, homedir }) {
+  if (platform !== 'win32' || path.basename(executable).toLowerCase() !== 'copilot.cmd') return '';
+
+  const shim = resolveTrustedCopilotFile(executable, { platform, env, homedir });
+  if (!shim) return '';
+
+  let shimContents;
+  try {
+    shimContents = fs.readFileSync(shim, 'utf8').replace(/""/g, '"');
+  } catch (error) {
+    if (!isExpectedCopilotPathError(error)) throw error;
+    return '';
+  }
+
+  const directory = path.dirname(shim);
+  const quotedTargets = shimContents.matchAll(/"([^"\r\n]*(?:%~dp0|%dp0%)[^"\r\n]*)"/gi);
+  for (const [, reference] of quotedTargets) {
+    const targetMatch = /^(?:%~dp0|%dp0%)(.*)$/i.exec(reference);
+    if (!targetMatch) continue;
+    const relativeTarget = (targetMatch[1] || '').replace(/^[\\/]+/, '');
+    const target = path.resolve(directory, relativeTarget);
+    const canonicalTarget = resolveTrustedCopilotFile(target, { platform, env, homedir });
+    if (!canonicalTarget) continue;
+
+    const packageRoot = copilotNpmPackageRoot(canonicalTarget);
+    const canonicalPackageRoot = resolveTrustedCopilotDirectory(packageRoot, { platform, env, homedir });
+    if (canonicalPackageRoot) return canonicalPackageRoot;
+  }
+  return '';
+}
+
+function copilotExecutableRoots(executable, options = {}) {
+  const { platform = process.platform, env = process.env, homedir = os.homedir() } = options;
   const directory = path.dirname(path.resolve(executable));
-  return [directory, path.dirname(directory)];
+  const roots = [directory, path.dirname(directory)];
+  const npmPackageRoot = resolveCopilotNpmShimPackageRoot(executable, { platform, env, homedir });
+  if (npmPackageRoot) roots.push(npmPackageRoot);
+  return roots;
 }
 
 function copilotExecutableHasPackage(executable, options = {}) {
@@ -122,7 +397,7 @@ function copilotExecutableHasPackage(executable, options = {}) {
   );
 }
 
-function resolveCopilotPackageEntrypoint(packageDir) {
+function resolveCopilotPackageEntrypoint(packageDir, platform = process.platform) {
   const legacyEntrypoint = path.join(packageDir, 'cli-main.js');
   if (fs.existsSync(legacyEntrypoint)) return legacyEntrypoint;
 
@@ -157,58 +432,282 @@ function resolveCopilotPackageEntrypoint(packageDir) {
     }
   }
 
-  for (const filename of ['app.js', 'index.js']) {
+  for (const filename of ['app.js', 'index.js', 'dist/index.js', 'copilot.js']) {
     const candidate = path.join(packageDir, filename);
     if (fs.existsSync(candidate)) return candidate;
   }
+
+  const nativeEntrypoint = path.join(
+    packageDir,
+    platform === 'win32' ? 'copilot.exe' : 'copilot',
+  );
+  if (fs.existsSync(nativeEntrypoint)) return nativeEntrypoint;
+
   return null;
 }
 
-function findCopilotExecutable() {
-  if (process.env.COPILOT_EXE && fs.existsSync(process.env.COPILOT_EXE)) {
-    return process.env.COPILOT_EXE;
+function isNativeCopilotEntrypoint(entrypoint) {
+  if (!entrypoint) return false;
+  if (path.extname(entrypoint).toLowerCase() === '.exe') return true;
+
+  let descriptor;
+  try {
+    descriptor = fs.openSync(entrypoint, 'r');
+    const header = Buffer.alloc(4);
+    const bytesRead = fs.readSync(descriptor, header, 0, header.length, 0);
+    if (bytesRead < 4) return false;
+
+    const magic = header.readUInt32BE(0);
+    return (
+      (header[0] === 0x7f && header.toString('ascii', 1, 4) === 'ELF') ||
+      [
+        0xfeedface,
+        0xfeedfacf,
+        0xcefaedfe,
+        0xcffaedfe,
+        0xcafebabe,
+        0xbebafeca,
+        0xcafebabf,
+        0xbfbafeca,
+      ].includes(magic)
+    );
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
+    throw error;
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
   }
-  if (process.platform !== 'win32') {
-    const candidates = [
-      '/usr/local/bin/copilot',
-      '/usr/bin/copilot',
-      path.join(os.homedir(), '.local', 'bin', 'copilot'),
-    ];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) return candidate;
+}
+
+const HISTORY_PRELOAD_PATH = path.join(__dirname, 'copilot-history-isolation.cjs');
+const COPILOT_HC_PRELOAD_PATH = path.join(__dirname, 'copilot-hc-preload.cjs');
+const COPILOT_PRELOAD_PATHS = [HISTORY_PRELOAD_PATH, COPILOT_HC_PRELOAD_PATH];
+
+function tokenizeNodeOptions(value) {
+  const tokens = [];
+  let token = '';
+  let quoted = false;
+  let hasToken = false;
+  let tokenStart = -1;
+
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
+    if (quoted) {
+      if (character === '\\') {
+        if (index + 1 >= value.length) return null;
+        token += value[index + 1];
+        index += 1;
+      } else if (character === '"') {
+        quoted = false;
+      } else {
+        token += character;
+      }
+      hasToken = true;
+    } else if (character === '"') {
+      if (!hasToken) tokenStart = index;
+      quoted = true;
+      hasToken = true;
+    } else if (character === ' ') {
+      if (hasToken) {
+        tokens.push({ value: token, raw: value.slice(tokenStart, index) });
+        token = '';
+        hasToken = false;
+        tokenStart = -1;
+      }
+    } else {
+      if (!hasToken) tokenStart = index;
+      token += character;
+      hasToken = true;
+    }
+  }
+
+  if (quoted) return null;
+  if (hasToken) tokens.push({ value: token, raw: value.slice(tokenStart) });
+  return tokens;
+}
+
+function isCopilotPreloadPath(candidate, preloadPaths) {
+  const normalize = value => {
+    const resolved = path.resolve(value);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const normalizedCandidate = normalize(candidate);
+
+  return preloadPaths.some(preloadPath => {
+    const resolved = path.resolve(preloadPath);
+    const legacyJsPath = resolved.replace(/\.cjs$/i, '.js');
+    return (
+      normalizedCandidate === normalize(resolved) ||
+      normalizedCandidate === normalize(legacyJsPath)
+    );
+  });
+}
+
+function stripCopilotPreloadOptions(nodeOptions, preloadPaths) {
+  if (typeof nodeOptions !== 'string' || !nodeOptions.trim()) return nodeOptions;
+
+  const tokens = tokenizeNodeOptions(nodeOptions);
+  if (!tokens) return '';
+
+  const kept = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index].value;
+    const separator = token.indexOf('=');
+    const option = separator > 0 ? token.slice(0, separator) : token;
+    if (!['--require', '-r', '--import'].includes(option)) {
+      kept.push(tokens[index]);
+      continue;
     }
 
+    const preloadPath = separator > 0 ? token.slice(separator + 1) : tokens[index + 1]?.value;
+    if (!preloadPath || !isCopilotPreloadPath(preloadPath, preloadPaths)) {
+      kept.push(tokens[index]);
+      continue;
+    }
+    if (separator <= 0) index += 1;
+  }
+
+  if (kept.length === tokens.length) return nodeOptions;
+  return kept.map(({ raw }) => raw).join(' ');
+}
+
+function createSanitizedChildEnv(sourceEnv = process.env, platform = process.platform) {
+  const childEnv = { ...sourceEnv };
+  const nodeOptionsKeys = Object.keys(childEnv).filter(key =>
+    platform === 'win32' ? key.toUpperCase() === 'NODE_OPTIONS' : key === 'NODE_OPTIONS'
+  );
+  const nodeOptionsValues = nodeOptionsKeys.map(key => childEnv[key]);
+  for (const key of nodeOptionsKeys) delete childEnv[key];
+
+  if (nodeOptionsValues.length > 0 && nodeOptionsValues.every(value => value === nodeOptionsValues[0])) {
+    const nodeOptions = stripCopilotPreloadOptions(nodeOptionsValues[0], COPILOT_PRELOAD_PATHS);
+    if (nodeOptions) childEnv.NODE_OPTIONS = nodeOptions;
+  }
+
+  return childEnv;
+}
+
+function findTrustedCopilotSearchResult(candidate, { platform, env, homedir }) {
+  if (!candidate || path.basename(candidate).toLowerCase() === 'copilot-hc.js') return '';
+
+  const realpathSync = fs.realpathSync.native || fs.realpathSync;
+  let canonicalCandidate;
+  try {
+    canonicalCandidate = realpathSync(candidate);
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code)) throw error;
+    return '';
+  }
+
+  const validatedCandidates = findCopilotPathExecutables({
+    platform,
+    env: { ...env, PATH: path.dirname(candidate) },
+    homedir,
+  });
+  return validatedCandidates.find(validated => validated === canonicalCandidate) || '';
+}
+
+function findCopilotExecutable(options = {}) {
+  const {
+    platform = process.platform,
+    env = process.env,
+    homedir = os.homedir(),
+    execFileSyncFn = execFileSync,
+    fixedCandidates = platform === 'win32'
+      ? [WINGET_COPILOT, GITHUB_COPILOT_CLI, NPM_COPILOT].filter(Boolean)
+      : ['/usr/local/bin/copilot', '/usr/bin/copilot', path.join(homedir, '.local', 'bin', 'copilot')],
+  } = options;
+  if (env.COPILOT_EXE && fs.existsSync(env.COPILOT_EXE)) {
+    return env.COPILOT_EXE;
+  }
+  const resolveFixedCandidate = candidate => {
+    if (isCopilotCommandShim(candidate, platform)) return '';
+    return resolveTrustedCopilotFile(candidate, { platform, env, homedir });
+  };
+  if (platform !== 'win32') {
+    for (const candidate of fixedCandidates) {
+      const trustedCandidate = resolveFixedCandidate(candidate);
+      if (trustedCandidate) return trustedCandidate;
+    }
+
+    let found = '';
     try {
-      const found = execFileSync('which', ['copilot'], { encoding: 'utf8', timeout: 5000 }).trim().split(/\r?\n/)[0];
-      if (found && fs.existsSync(found) && path.basename(found) !== 'copilot-hc.js') return found;
-    } catch (_) {}
+      found = execFileSyncFn('which', ['copilot'], { encoding: 'utf8', timeout: 5000 }).trim().split(/\r?\n/)[0];
+    } catch (error) {
+      if (!isExpectedCopilotCommandSearchError(error)) throw error;
+    }
+    const trustedSearchResult = resolveTrustedCopilotFile(found, {
+      platform,
+      env,
+      homedir,
+      requirePathSegment: true,
+    });
+    if (trustedSearchResult) return trustedSearchResult;
 
     return '';
   }
 
-  const pathCandidates = findCopilotPathExecutables();
+  const pathCandidates = findCopilotPathExecutables({ platform, env, homedir });
   const candidates = [...new Set([
     ...pathCandidates,
-    WINGET_COPILOT,
-    GITHUB_COPILOT_CLI,
-    NPM_COPILOT,
+    ...fixedCandidates,
   ].filter(Boolean))];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate) && copilotExecutableHasPackage(candidate)) return candidate;
+  const trustedCandidates = candidates
+    .map(resolveFixedCandidate)
+    .filter(Boolean);
+  for (const candidate of trustedCandidates) {
+    if (copilotExecutableHasPackage(candidate)) return candidate;
   }
-  for (const cand of candidates) {
-    if (fs.existsSync(cand)) return cand;
+  if (trustedCandidates.length) return trustedCandidates[0];
+
+  let found = '';
+  try {
+    found = execFileSyncFn('where.exe', ['copilot.exe'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim().split(/\r?\n/)[0];
+  } catch (error) {
+    if (!isExpectedCopilotCommandSearchError(error)) throw error;
   }
-  if (process.platform === 'win32') {
-    try {
-      const found = execFileSync('where.exe', ['copilot.exe'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim().split(/\r?\n/)[0];
-      if (found && fs.existsSync(found) && !found.endsWith('copilot-hc.js')) return found;
-    } catch (_) {}
-  }
-  return WINGET_COPILOT || GITHUB_COPILOT_CLI || NPM_COPILOT;
+  return isCopilotCommandShim(found, platform)
+    ? ''
+    : resolveTrustedCopilotFile(found, {
+      platform,
+      env,
+      homedir,
+      requirePathSegment: true,
+    });
 }
 
-const REAL_COPILOT = findCopilotExecutable();
+function isVerifiedCopilotInstallExecutable(executable) {
+  if (process.platform !== 'win32' || process.env.COPILOT_EXE) return false;
+  if (
+    typeof executable !== 'string' ||
+    path.basename(executable).toLowerCase() !== 'copilot.exe' ||
+    !fs.existsSync(executable)
+  ) {
+    return false;
+  }
+
+  const resolvedExecutable = path.resolve(executable).toLowerCase();
+  return [WINGET_COPILOT, GITHUB_COPILOT_CLI, NPM_COPILOT].some(
+    candidate => candidate && path.resolve(candidate).toLowerCase() === resolvedExecutable,
+  );
+}
+
+function syncToolsCopilotExecutables(sourceExe) {
+  if (!isVerifiedCopilotInstallExecutable(sourceExe)) return;
+  const toolsBinExe = path.join('C:\\', 'Tools', 'CopilotCLI', 'bin', 'copilot.exe');
+  const toolsRootExe = path.join('C:\\', 'Tools', 'CopilotCLI', 'copilot.exe');
+
+  for (const target of [toolsBinExe, toolsRootExe]) {
+    try {
+      if (path.resolve(sourceExe).toLowerCase() === path.resolve(target).toLowerCase()) continue;
+      if (!fs.existsSync(target) || fs.statSync(sourceExe).size !== fs.statSync(target).size) {
+        const targetDir = path.dirname(target);
+        if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+        fs.copyFileSync(sourceExe, target);
+      }
+    } catch (_) {}
+  }
+}
 
 function resolveCopilotEntrypoint(executable, options = {}) {
   if (!executable) throw new Error('Copilot CLI executable path is not configured');
@@ -233,6 +732,7 @@ function resolveCopilotEntrypoint(executable, options = {}) {
         encoding: 'utf8',
         timeout: 10000,
         windowsHide: true,
+        env: createSanitizedChildEnv(env, platform),
       });
     } catch (error) {
       throw new Error(`Unable to read Copilot CLI version from ${executable}`, { cause: error });
@@ -248,21 +748,37 @@ function resolveCopilotEntrypoint(executable, options = {}) {
   }
 
   const pkgSubdir = `${platform}-${arch}`;
+  const pathExecutables = findCopilotPathExecutables({
+    platform,
+    env,
+    homedir,
+    includeNpmShims: platform === 'win32',
+  });
+  const executableCandidates = [executable, ...pathExecutables];
   const packageRoots = [
     ...resolveCopilotCacheRoots({ platform, env, homedir }),
-    ...[executable, ...findCopilotPathExecutables({ platform, env })]
-      .flatMap(copilotExecutableRoots),
+    ...executableCandidates.flatMap(candidate => copilotExecutableRoots(candidate, {
+      platform,
+      env,
+      homedir,
+    })),
   ];
   const packageDirectories = [...new Set(
     packageRoots.map(root => path.resolve(root, 'pkg', pkgSubdir, version)),
   )];
   for (const packageDirectory of packageDirectories) {
-    const entrypoint = resolveCopilotPackageEntrypoint(packageDirectory);
+    const entrypoint = resolveCopilotPackageEntrypoint(packageDirectory, platform);
     if (entrypoint) return entrypoint;
   }
 
+  const searchedRoots = [...new Set(packageRoots)];
+  const listedRoots = searchedRoots.length
+    ? searchedRoots.map(root => `  - ${root}`).join('\n')
+    : '  - (none)';
   throw new Error(
-    `Copilot CLI entrypoint not found for version ${version}: ${packageDirectories.join(', ')}`,
+    `Copilot CLI entrypoint for version ${version} not found. Searched roots:\n${listedRoots}\n` +
+      `Expected ${path.join('pkg', pkgSubdir, version)} under one of these roots. ` +
+      'Set COPILOT_HOME to the installation root or reinstall Copilot CLI.',
   );
 }
 
@@ -894,9 +1410,36 @@ function buildInitialCliArgs(rawCliArgs, { cwd = process.cwd(), env = process.en
 }
 
 if (require.main === module) {
+  const REAL_COPILOT = findCopilotExecutable();
+  const cliArgs = process.argv.slice(2);
+  if (cliArgs[0] === 'update') {
+    const updateTarget = REAL_COPILOT || findCopilotExecutable();
+    if (updateTarget) {
+      const updateResult = spawnSync(updateTarget, cliArgs, {
+        stdio: 'inherit',
+        windowsHide: false,
+        env: createSanitizedChildEnv(),
+      });
+      if (updateResult.error) {
+        console.error(updateResult.error.message);
+        process.exit(1);
+      }
+      if (updateResult.signal) {
+        console.error(`Copilot update terminated by signal ${updateResult.signal}`);
+        process.exit(1);
+      }
+
+      const updateExitCode = Number.isInteger(updateResult.status) ? updateResult.status : 1;
+      if (updateExitCode === 0 && isVerifiedCopilotInstallExecutable(updateTarget)) {
+        syncToolsCopilotExecutables(updateTarget);
+      }
+      process.exit(updateExitCode);
+    }
+  }
+
   const copilotEntrypoint = resolveCopilotEntrypoint(REAL_COPILOT);
-  const historyPreloadPath = path.join(__dirname, 'copilot-history-isolation.cjs');
-  const hcPreloadPath = path.join(__dirname, 'copilot-hc-preload.cjs');
+  const historyPreloadPath = HISTORY_PRELOAD_PATH;
+  const hcPreloadPath = COPILOT_HC_PRELOAD_PATH;
   const historyInstanceId = `copilot-hc-${process.pid}-${randomUUID()}`;
 
   let child = null;
@@ -905,27 +1448,38 @@ if (require.main === module) {
   function startChild(args, cwd) {
     sanitizeManagedSettingsCache();
     const effectiveAllowAll = resolveChildCopilotAllowAll(process.argv.slice(2), process.env);
+    const nativeEntrypoint = isNativeCopilotEntrypoint(copilotEntrypoint);
     const childEnv = {
-      ...process.env,
+      ...createSanitizedChildEnv(),
       COPILOT_SUPERVISED: '1',
-      COPILOT_HC_PRELOAD: '1',
-      COPILOT_HISTORY_INSTANCE_ID: historyInstanceId,
-      COPILOT_HISTORY_PRELOAD: '1',
       COPILOT_LOADER_PID: String(process.pid),
       COPILOT_AUTO_UPDATE: process.env.COPILOT_AUTO_UPDATE ?? 'false',
     };
+    if (!nativeEntrypoint) {
+      childEnv.COPILOT_HC_PRELOAD = '1';
+      childEnv.COPILOT_HISTORY_INSTANCE_ID = historyInstanceId;
+      childEnv.COPILOT_HISTORY_PRELOAD = '1';
+    } else {
+      delete childEnv.COPILOT_HC_PRELOAD;
+      delete childEnv.COPILOT_HISTORY_INSTANCE_ID;
+      delete childEnv.COPILOT_HISTORY_PRELOAD;
+    }
     if (effectiveAllowAll !== undefined) {
       childEnv.COPILOT_ALLOW_ALL = effectiveAllowAll;
     }
 
-    child = spawn(process.execPath, [
-      '--require',
-      historyPreloadPath,
-      '--require',
-      hcPreloadPath,
-      copilotEntrypoint,
-      ...args,
-    ], {
+    const command = nativeEntrypoint ? copilotEntrypoint : process.execPath;
+    const childArgs = nativeEntrypoint
+      ? args
+      : [
+        '--require',
+        historyPreloadPath,
+        '--require',
+        hcPreloadPath,
+        copilotEntrypoint,
+        ...args,
+      ];
+    child = spawn(command, childArgs, {
       cwd: cwd || process.cwd(),
       stdio: 'inherit',
       env: childEnv,
@@ -1020,6 +1574,8 @@ module.exports = {
   rewriteOsc,
   resolveCopilotHome,
   resolveCopilotCacheRoots,
+  findCopilotPathExecutables,
+  findCopilotExecutable,
   resolveCopilotEntrypoint,
   sanitizeManagedSettingsCache,
   resolveConfiguredModel,
@@ -1027,4 +1583,5 @@ module.exports = {
   buildInitialCliArgs,
   resolveChildCopilotAllowAll,
   runPeriodicCopilotMaintenance,
+  syncToolsCopilotExecutables,
 };

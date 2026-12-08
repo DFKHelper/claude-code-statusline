@@ -41,7 +41,7 @@
 | Module Path | Layer / Role | Primary Exports | Architectural Purpose |
 | :--- | :--- | :--- | :--- |
 | `copilot-hc-preload.cjs` | **Terminal Proxy / Filter** | `createStreamFilter`, `wrapWriteStream`, `installPreload` | High-contrast/neon terminal filter and preload for Copilot CLI |
-| `copilot-hc.js` | **Terminal Proxy / Filter** | `boostGrayBackground`, `createRewriteState`, `transformColor`, `transformSgrParams`, `rewrite` *(+10 more)* | High-contrast / neon proxy for GitHub Copilot CLI |
+| `copilot-hc.js` | **Terminal Proxy / Filter** | `boostGrayBackground`, `createRewriteState`, `transformColor`, `transformSgrParams`, `rewrite` *(+13 more)* | High-contrast / neon proxy for GitHub Copilot CLI |
 | `copilot-history-isolation.cjs` | **Domain Core** | `pruneOldInstanceHistoryFiles`, `touchInstanceHistoryFile`, `wrapHistoryApi` | Component implementation |
 | `copilot-history-storage.cjs` | **Domain Core** | `hasInitializedStore`, `instanceHistoryPath`, `isValidInstanceId`, `pruneOldInstanceHistoryFiles`, `readMentionSnapshot` *(+7 more)* | Component implementation |
 | `install.js` | **Setup / Settings Installer** | *(CLI Executable / Script)* | Backs up Claude Code's and Copilot CLI's settings.json and (re)adds the statusLine entry to each |
