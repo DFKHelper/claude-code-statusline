@@ -1484,7 +1484,12 @@ if (require.main === module) {
   if (cliArgs[0] === 'update') {
     const updateTarget = REAL_COPILOT || findCopilotExecutable();
     if (updateTarget) {
-      const updateResult = spawnSync(updateTarget, cliArgs, {
+      const updateIsNpmShim = isCopilotCommandShim(updateTarget, process.platform);
+      const updateCommand = updateIsNpmShim ? process.execPath : updateTarget;
+      const updateArgs = updateIsNpmShim
+        ? [resolveCopilotEntrypoint(updateTarget), ...cliArgs]
+        : cliArgs;
+      const updateResult = spawnSync(updateCommand, updateArgs, {
         stdio: 'inherit',
         windowsHide: false,
         env: createSanitizedChildEnv(),

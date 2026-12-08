@@ -447,6 +447,43 @@ test(
   },
 );
 
+test('update dispatches a trusted npm command shim through Node on Windows', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), 'copilot-update-npm-shim-'));
+  const shimDir = path.join(home, 'npm');
+  const shimPath = path.join(shimDir, 'copilot.cmd');
+  const packageRoot = path.join(shimDir, 'node_modules', '@github', 'copilot');
+  const entrypoint = path.join(packageRoot, 'index.js');
+  try {
+    fs.mkdirSync(path.join(packageRoot, 'pkg', `win32-${process.arch}`), { recursive: true });
+    fs.writeFileSync(
+      shimPath,
+      '@ECHO off\r\nnode "%~dp0\\node_modules\\@github\\copilot\\index.js" %*\r\n',
+      'utf8',
+    );
+    const manifest = JSON.stringify({ name: '@github/copilot', version: '1.0.118', main: 'index.js' });
+    fs.writeFileSync(path.join(packageRoot, 'package.json'), manifest);
+    fs.writeFileSync(entrypoint, "process.stdout.write(process.argv.slice(2).join(' '));", 'utf8');
+
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'),
+    );
+    Object.assign(env, { COPILOT_EXE: '', COPILOT_HOME: home, PATH: shimDir, USERPROFILE: home });
+    const result = spawnSync(process.execPath, ['copilot-hc.js', 'update'], {
+      cwd: __dirname,
+      encoding: 'utf8',
+      env,
+    });
+
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.deepEqual([result.status, result.stdout], [0, 'update'], result.stderr);
+    assert.doesNotMatch(result.stderr, /\bEINVAL\b/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('resolveCopilotEntrypoint rejects cli-main.js and index.js symlinks outside the package root', () => {
   const home = fs.mkdtempSync(path.join(os.homedir(), 'copilot-entrypoint-symlink-home-'));
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-entrypoint-symlink-target-'));
