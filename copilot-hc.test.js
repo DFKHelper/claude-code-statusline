@@ -102,6 +102,72 @@ test('findCopilotExecutable rejects untrusted PATH directories without subproces
   }
 });
 
+test('Temp executables remain untrusted when HOME or COPILOT_HOME points inside Temp', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-configured-temp-root-'));
+  const executable = path.join(tempRoot, process.platform === 'win32' ? 'copilot.exe' : 'copilot');
+  try {
+    fs.writeFileSync(executable, '', 'utf8');
+    fs.writeFileSync(path.join(tempRoot, 'app.js'), '', 'utf8');
+    if (process.platform !== 'win32') fs.chmodSync(executable, 0o755);
+
+    const baseEnv = {
+      COPILOT_EXE: '',
+      PATH: tempRoot,
+      TEMP: os.tmpdir(),
+      TMP: os.tmpdir(),
+      TMPDIR: os.tmpdir(),
+    };
+    const scenarios = [
+      {
+        name: 'HOME/USERPROFILE',
+        homedir: tempRoot,
+        env: {
+          ...baseEnv,
+          HOME: tempRoot,
+          USERPROFILE: tempRoot,
+          COPILOT_HOME: path.join(os.homedir(), 'copilot-home'),
+        },
+      },
+      {
+        name: 'COPILOT_HOME',
+        homedir: os.homedir(),
+        env: {
+          ...baseEnv,
+          HOME: os.homedir(),
+          USERPROFILE: os.homedir(),
+          COPILOT_HOME: tempRoot,
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      assert.equal(
+        findCopilotExecutable({
+          platform: process.platform,
+          env: scenario.env,
+          homedir: scenario.homedir,
+          fixedCandidates: [],
+        }),
+        '',
+        `${scenario.name} must not trust an executable in Temp`,
+      );
+      assert.throws(
+        () => resolveCopilotEntrypoint(executable, {
+          platform: process.platform,
+          arch: process.arch,
+          env: scenario.env,
+          homedir: scenario.homedir,
+          execVersion: 'GitHub Copilot CLI 1.0.118',
+        }),
+        /Copilot CLI entrypoint/,
+        `${scenario.name} must not resolve an entrypoint in Temp`,
+      );
+    }
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
 test('syncToolsCopilotExecutables atomically replaces same-size stale executables', {
   skip: process.platform !== 'win32',
 }, () => {
@@ -169,7 +235,7 @@ test('syncToolsCopilotExecutables atomically replaces same-size stale executable
 });
 
 async function withTemporaryHome(prefix, callback) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const home = fs.mkdtempSync(path.join(os.homedir(), prefix));
   try {
     return await callback(home);
   } finally {
@@ -521,7 +587,7 @@ test('resolveCopilotEntrypoint rejects cli-main.js and index.js symlinks outside
 });
 
 test('resolveCopilotEntrypoint resolves the Linux ARM64 XDG cache path', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-arm64-cache-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-arm64-cache-test-'));
   try {
     const expectedEntrypoint = path.join(tmpDir, 'copilot', 'pkg', 'linux-arm64', '1.0.118', 'cli-main.js');
     fs.mkdirSync(path.dirname(expectedEntrypoint), { recursive: true });
@@ -543,7 +609,7 @@ test('resolveCopilotEntrypoint resolves the Linux ARM64 XDG cache path', () => {
 });
 
 test('resolveCopilotEntrypoint searches beside the executable when COPILOT_HOME is separate', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-install-root-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-install-root-test-'));
   try {
     const installRoot = path.join(tmpDir, 'CopilotCLI');
     const executable = path.join(installRoot, 'bin', 'copilot.exe');
@@ -576,8 +642,7 @@ test('resolveCopilotEntrypoint searches beside the executable when COPILOT_HOME 
 });
 
 test('resolveCopilotEntrypoint finds the package from COPILOT_HOME ancestors and PATH', () => {
-  const canonicalTempDir = fs.realpathSync.native(os.tmpdir());
-  const tmpDir = fs.mkdtempSync(path.join(canonicalTempDir, 'copilot-path-root-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-path-root-test-'));
   try {
     const installRoot = path.join(tmpDir, 'Tools', 'CopilotCLI');
     const copilotHome = path.join(installRoot, 'home', '.copilot');
@@ -635,7 +700,7 @@ test('resolveCopilotEntrypoint finds the package from COPILOT_HOME ancestors and
 });
 
 test('resolveCopilotEntrypoint uses package bin metadata when cli-main.js is absent', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-package-bin-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-package-bin-test-'));
   try {
     const installRoot = path.join(tmpDir, 'CopilotCLI');
     const executable = path.join(installRoot, 'bin', 'copilot.exe');
@@ -669,7 +734,7 @@ test('resolveCopilotEntrypoint uses package bin metadata when cli-main.js is abs
 
 test('resolveCopilotEntrypoint recognizes modern JavaScript package layouts', () => {
   for (const relativeEntrypoint of ['index.js', 'dist/index.js', 'copilot.js']) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-modern-layout-test-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-modern-layout-test-'));
     try {
       const copilotHome = path.join(tmpDir, 'home', '.copilot');
       const packageDir = path.join(
@@ -707,21 +772,24 @@ test('resolveCopilotEntrypoint recognizes modern JavaScript package layouts', ()
   }
 });
 
-test('resolveCopilotEntrypoint canonicalizes raw Windows 8.3 temporary paths', {
+test('resolveCopilotEntrypoint canonicalizes raw Windows 8.3 home paths', {
   skip: process.platform !== 'win32',
 }, () => {
-  const rawTempRoot = rawMkdtempSync(path.join(os.tmpdir(), 'copilot-hc-83-'));
+  const rawHomeRoot = rawMkdtempSync(path.join(os.homedir(), 'copilot-hc-83-'));
   try {
-    const longHome = path.join(rawTempRoot, 'copilot-hc-very-long-home-directory');
+    const longHome = path.join(rawHomeRoot, 'copilot-hc-very-long-home-directory');
     fs.mkdirSync(longHome);
     const shortHome = childProcess.execFileSync(
       'cmd.exe',
       ['/d', '/c', 'for %I in ("' + longHome + '") do @echo %~sI'],
       { encoding: 'utf8', windowsVerbatimArguments: true },
     ).trim();
+    const hasShortNameComponent = shortHome
+      .split(/[\\/]/)
+      .some(component => /~\d+(?:\.[^.]*)?$/i.test(component));
     assert.ok(
-      shortHome.includes('~'),
-      `cmd.exe should return a real 8.3 path for ${longHome}, got ${shortHome}`,
+      hasShortNameComponent,
+      `cmd.exe should return an 8.3 path component for ${longHome}, got ${shortHome}`,
     );
 
     const copilotHome = path.join(shortHome, '.copilot');
@@ -755,10 +823,10 @@ test('resolveCopilotEntrypoint canonicalizes raw Windows 8.3 temporary paths', {
     assert.equal(
       actualEntrypoint,
       canonicalEntrypoint,
-      `raw temporary paths should resolve canonically to ${canonicalEntrypoint}`,
+      `raw home paths should resolve canonically to ${canonicalEntrypoint}`,
     );
   } finally {
-    fs.rmSync(rawTempRoot, { recursive: true, force: true });
+    fs.rmSync(rawHomeRoot, { recursive: true, force: true });
   }
 });
 
@@ -767,7 +835,7 @@ test('resolveCopilotEntrypoint recognizes platform-native package binaries', () 
     { platform: 'win32', filename: 'copilot.exe' },
     { platform: 'linux', filename: 'copilot' },
   ]) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-native-layout-test-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-native-layout-test-'));
     try {
       const copilotHome = path.join(tmpDir, 'home', '.copilot');
       const packageDir = path.join(
@@ -801,7 +869,7 @@ test('resolveCopilotEntrypoint recognizes platform-native package binaries', () 
 });
 
 test('resolveCopilotEntrypoint searches COPILOT_HOME before LOCALAPPDATA and explains missing roots', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-fallback-roots-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-fallback-roots-test-'));
   try {
     const copilotHome = path.join(tmpDir, 'copilot-home');
     const localAppData = path.join(tmpDir, 'local-app-data');
@@ -861,7 +929,7 @@ test('resolveCopilotEntrypoint searches COPILOT_HOME before LOCALAPPDATA and exp
 });
 
 test('copilot-hc is import-safe and launches JavaScript and native entrypoints correctly', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-main-entrypoint-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-main-entrypoint-test-'));
   try {
     const sourcePath = path.join(__dirname, 'copilot-hc.js');
     const spyPath = path.join(tmpDir, 'spawn-spy.cjs');
@@ -1587,7 +1655,7 @@ test('keeps the active foreground across output chunks', () => {
 });
 
 test('explicit COPILOT_HOME confines managed-settings scans and cache roots', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-explicit-home-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-explicit-home-test-'));
   const userHome = path.join(tmpDir, 'user-home');
   const copilotHome = path.join(tmpDir, 'isolated-copilot-home');
   const sharedCache = path.join(userHome, '.cache', 'copilot');
@@ -1709,7 +1777,7 @@ test('findCopilotPathExecutables rejects relative PATH segments', () => {
 });
 
 test('findCopilotPathExecutables trusts home installs, not arbitrary PATH directories', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-path-trust-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.homedir(), 'copilot-path-trust-test-'));
   try {
     const homeDir = path.join(tmpDir, 'home');
     const homeBin = path.join(homeDir, 'bin');
@@ -1735,7 +1803,6 @@ test('findCopilotPathExecutables trusts home installs, not arbitrary PATH direct
       COPILOT_HOME: redirectedHome,
       PATH: untrustedBin,
     };
-    assert.deepEqual(findCopilotPathExecutables({ env }), []);
     assert.deepEqual(findCopilotPathExecutables({ env, homedir: homeDir }), []);
 
     env.PATH = linkedBin;

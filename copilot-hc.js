@@ -109,7 +109,6 @@ function buildTrustedCopilotPathRoots(
 ) {
   const effectiveHome = homedir || os.homedir();
   const roots = [effectiveHome];
-  const copilotHomeRoots = [];
   if (platform === 'win32') {
     const roamingAppData = env.APPDATA || path.join(effectiveHome, 'AppData', 'Roaming');
     const localAppData = env.LOCALAPPDATA || path.join(effectiveHome, 'AppData', 'Local');
@@ -149,14 +148,12 @@ function buildTrustedCopilotPathRoots(
     const copilotHome = resolveCopilotHome(env, effectiveHome);
     const copilotHomeParent = path.dirname(copilotHome);
     roots.push(copilotHomeParent);
-    copilotHomeRoots.push(copilotHomeParent);
     if (
       path.basename(copilotHome).toLowerCase() === '.copilot' &&
       path.basename(copilotHomeParent).toLowerCase() === 'home'
     ) {
       const installRoot = path.dirname(copilotHomeParent);
       roots.push(installRoot);
-      copilotHomeRoots.push(installRoot);
     }
   }
 
@@ -172,13 +169,11 @@ function buildTrustedCopilotPathRoots(
     }
   };
   const trustedRoots = roots.map(canonicalDirectory).filter(Boolean);
-  const canonicalHome = canonicalDirectory(effectiveHome);
-  const trustedCopilotHomeRoots = copilotHomeRoots.map(canonicalDirectory).filter(Boolean);
   const excludedRoots = [
     canonicalDirectory(path.join(effectiveHome, 'Downloads')),
     canonicalDirectory(path.join(effectiveHome, 'Desktop')),
   ].filter(Boolean);
-  const temporaryRoots = [os.tmpdir(), env.TEMP, env.TMP];
+  const temporaryRoots = [os.tmpdir(), env.TEMP, env.TMP, env.TMPDIR];
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA || path.join(effectiveHome, 'AppData', 'Local');
     temporaryRoots.push(path.join(localAppData, 'Temp'));
@@ -188,13 +183,7 @@ function buildTrustedCopilotPathRoots(
   for (const temporaryRoot of temporaryRoots) {
     const canonicalTemp = canonicalDirectory(temporaryRoot);
     if (!canonicalTemp) continue;
-    const homeIsInTemp = canonicalHome && isPathWithinRoot(canonicalTemp, canonicalHome);
-    const copilotHomeIsInTemp = trustedCopilotHomeRoots.some(
-      root => isPathWithinRoot(canonicalTemp, root),
-    );
-    if (!homeIsInTemp && !copilotHomeIsInTemp) {
-      excludedRoots.push(canonicalTemp);
-    }
+    excludedRoots.push(canonicalTemp);
   }
   return {
     trustedRoots: [...new Set(trustedRoots)],
