@@ -34,7 +34,11 @@ for (const method of ['execFileSync', 'spawn', 'spawnSync']) {
       Array.isArray(args[0]) &&
       args[0][0] === '--version'
     ) {
-      versionProbeCalls.push(String(command));
+      versionProbeCalls.push({
+        method,
+        command: String(command),
+        args: args[0].slice(),
+      });
       return versionProbeOutput;
     }
     return original.call(this, command, ...args);
@@ -152,6 +156,20 @@ test('Temp executables remain untrusted when HOME or COPILOT_HOME points inside 
       },
     ];
 
+    const scenario = scenarios[0];
+    const canonicalExecutable = (fs.realpathSync.native || fs.realpathSync)(executable);
+    const executableAlias = `${tempRoot}${path.sep}.${path.sep}${path.basename(executable)}`;
+    assert.equal(
+      findCopilotExecutable({
+        platform: process.platform,
+        env: { ...scenario.env, COPILOT_EXE: executableAlias },
+        homedir: scenario.homedir,
+        fixedCandidates: [],
+      }),
+      canonicalExecutable,
+      'an absolute COPILOT_EXE override must be returned canonically',
+    );
+
     versionProbeCalls.length = 0;
     interceptVersionProbes = true;
     try {
@@ -215,23 +233,73 @@ test('Temp executables remain untrusted when HOME or COPILOT_HOME points inside 
       );
       assert.deepEqual(versionProbeCalls, [], 'a mismatched override must not be probed');
 
-      const matchingOverride = process.platform === 'win32'
-        ? executable.toUpperCase()
-        : executable;
-      const matchingOverrideOptions = {
+      const missingExecutable = path.join(tempRoot, 'missing-copilot.exe');
+      const missingOverrideOptions = {
         ...mismatchedOverrideOptions,
-        env: { ...scenario.env, COPILOT_EXE: matchingOverride },
+        env: { ...scenario.env, COPILOT_EXE: missingExecutable },
       };
       versionProbeCalls.length = 0;
       assert.throws(
-        () => resolveCopilotEntrypoint(executable, matchingOverrideOptions),
-        /Copilot CLI entrypoint for version 1\.0\.118 not found/,
-        'a matching COPILOT_EXE override may be probed',
+        () => resolveCopilotEntrypoint(missingExecutable, missingOverrideOptions),
+        /Refusing to execute untrusted Copilot CLI executable/,
+        'a non-existent matching override must not authorize the probe',
       );
       assert.deepEqual(
         versionProbeCalls,
-        [executable],
-        'a matching COPILOT_EXE override may authorize only its own probe',
+        [],
+        'a non-existent matching override must not be probed',
+      );
+
+      const originalCwd = process.cwd();
+      try {
+        process.chdir(tempRoot);
+        const relativeExecutable = path.basename(executable);
+        const relativeOverrideOptions = {
+          platform: process.platform,
+          arch: process.arch,
+          env: { ...scenario.env, COPILOT_EXE: relativeExecutable, PATH: '' },
+          homedir: scenario.homedir,
+        };
+        assert.equal(
+          findCopilotExecutable({
+            platform: process.platform,
+            env: relativeOverrideOptions.env,
+            homedir: scenario.homedir,
+            fixedCandidates: [],
+          }),
+          '',
+          'a relative COPILOT_EXE override must not be returned',
+        );
+        versionProbeCalls.length = 0;
+        assert.throws(
+          () => resolveCopilotEntrypoint(relativeExecutable, relativeOverrideOptions),
+          /Refusing to execute untrusted Copilot CLI executable/,
+          'a relative COPILOT_EXE override must not authorize the probe',
+        );
+        assert.deepEqual(
+          versionProbeCalls,
+          [],
+          'a relative COPILOT_EXE override must not be probed',
+        );
+      } finally {
+        process.chdir(originalCwd);
+      }
+
+      const matchingOverride = executableAlias;
+      const matchingOverrideOptions = {
+        ...mismatchedOverrideOptions,
+        env: { ...scenario.env, COPILOT_EXE: executable },
+      };
+      versionProbeCalls.length = 0;
+      assert.throws(
+        () => resolveCopilotEntrypoint(matchingOverride, matchingOverrideOptions),
+        /Copilot CLI entrypoint for version 1\.0\.118 not found/,
+        'a matching COPILOT_EXE override may authorize probing its canonical path',
+      );
+      assert.deepEqual(
+        versionProbeCalls,
+        [{ method: 'execFileSync', command: canonicalExecutable, args: ['--version'] }],
+        'the version probe must receive the canonical approved executable path',
       );
     } finally {
       interceptVersionProbes = false;

@@ -206,14 +206,31 @@ function isExpectedCopilotPathError(error) {
   return ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code);
 }
 
-function resolveComparablePath(candidate) {
-  const resolvedPath = path.resolve(candidate);
+function resolveApprovedOverrideExecutable(executable, configuredExecutable) {
+  if (
+    typeof executable !== 'string' ||
+    !path.isAbsolute(executable) ||
+    typeof configuredExecutable !== 'string' ||
+    !configuredExecutable.trim() ||
+    !path.isAbsolute(configuredExecutable)
+  ) {
+    return '';
+  }
+
   const realpathSync = fs.realpathSync.native || fs.realpathSync;
   try {
-    return realpathSync(resolvedPath);
+    const canonicalExecutable = realpathSync(executable);
+    const canonicalConfiguredExecutable = realpathSync(configuredExecutable);
+    if (
+      canonicalExecutable !== canonicalConfiguredExecutable ||
+      !fs.statSync(canonicalExecutable).isFile()
+    ) {
+      return '';
+    }
+    return canonicalExecutable;
   } catch (error) {
     if (!isExpectedCopilotPathError(error)) throw error;
-    return resolvedPath;
+    return '';
   }
 }
 
@@ -646,9 +663,11 @@ function findCopilotExecutable(options = {}) {
       ? [WINGET_COPILOT, GITHUB_COPILOT_CLI, NPM_COPILOT].filter(Boolean)
       : ['/usr/local/bin/copilot', '/usr/bin/copilot', path.join(homedir, '.local', 'bin', 'copilot')],
   } = options;
-  if (env.COPILOT_EXE && fs.existsSync(env.COPILOT_EXE)) {
-    return env.COPILOT_EXE;
-  }
+  const configuredExecutable = resolveApprovedOverrideExecutable(
+    env.COPILOT_EXE,
+    env.COPILOT_EXE,
+  );
+  if (configuredExecutable) return configuredExecutable;
   const resolveFixedCandidate = candidate =>
     resolveTrustedCopilotFile(candidate, { platform, env, homedir });
   const pathCandidates = findCopilotPathExecutables({
@@ -790,31 +809,27 @@ function resolveCopilotEntrypoint(executable, options = {}) {
   if (typeof execVersion === 'string') {
     versionOutput = execVersion;
   } else {
-    const configuredExecutable = env.COPILOT_EXE;
-    const matchesConfiguredExecutable =
-      typeof configuredExecutable === 'string' &&
-      Boolean(configuredExecutable.trim()) &&
-      typeof executable === 'string' &&
-      Boolean(executable.trim()) &&
-      resolveComparablePath(executable) === resolveComparablePath(configuredExecutable);
-    if (
-      !matchesConfiguredExecutable &&
-      !resolveTrustedCopilotFile(executable, context)
-    ) {
+    const approvedExecutable =
+      resolveTrustedCopilotFile(executable, context) ||
+      resolveApprovedOverrideExecutable(executable, env.COPILOT_EXE);
+    if (!approvedExecutable) {
       throw new Error(
         `Refusing to execute untrusted Copilot CLI executable: ${executable}`,
       );
     }
 
     try {
-      versionOutput = execFileSync(executable, ['--version'], {
+      versionOutput = execFileSync(approvedExecutable, ['--version'], {
         encoding: 'utf8',
         timeout: 10000,
         windowsHide: true,
         env: createSanitizedChildEnv(env, platform),
       });
     } catch (error) {
-      throw new Error(`Unable to read Copilot CLI version from ${executable}`, { cause: error });
+      throw new Error(
+        `Unable to read Copilot CLI version from ${approvedExecutable}`,
+        { cause: error },
+      );
     }
   }
 
