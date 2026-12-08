@@ -11,6 +11,9 @@ const childProcess = require('node:child_process');
 const { spawnSync } = childProcess;
 const pathLookupSubprocesses = [];
 const shimExecutionAttempts = [];
+const versionProbeCalls = [];
+const versionProbeOutput = 'GitHub Copilot CLI 1.0.118';
+let interceptVersionProbes = false;
 const originalChildProcessMethods = {};
 for (const method of ['execFileSync', 'spawn', 'spawnSync']) {
   const original = childProcess[method];
@@ -24,6 +27,15 @@ for (const method of ['execFileSync', 'spawn', 'spawnSync']) {
     if (executable === 'copilot.cmd') {
       shimExecutionAttempts.push(String(command));
       throw new Error('npm copilot.cmd shims must not execute');
+    }
+    if (
+      method === 'execFileSync' &&
+      interceptVersionProbes &&
+      Array.isArray(args[0]) &&
+      args[0][0] === '--version'
+    ) {
+      versionProbeCalls.push(String(command));
+      return versionProbeOutput;
     }
     return original.call(this, command, ...args);
   };
@@ -140,28 +152,90 @@ test('Temp executables remain untrusted when HOME or COPILOT_HOME points inside 
       },
     ];
 
-    for (const scenario of scenarios) {
-      assert.equal(
-        findCopilotExecutable({
-          platform: process.platform,
-          env: scenario.env,
-          homedir: scenario.homedir,
-          fixedCandidates: [],
-        }),
-        '',
-        `${scenario.name} must not trust an executable in Temp`,
-      );
-      assert.throws(
-        () => resolveCopilotEntrypoint(executable, {
+    versionProbeCalls.length = 0;
+    interceptVersionProbes = true;
+    try {
+      for (const scenario of scenarios) {
+        assert.equal(
+          findCopilotExecutable({
+            platform: process.platform,
+            env: scenario.env,
+            homedir: scenario.homedir,
+            fixedCandidates: [],
+          }),
+          '',
+          `${scenario.name} must not trust an executable in Temp`,
+        );
+        const options = {
           platform: process.platform,
           arch: process.arch,
           env: scenario.env,
           homedir: scenario.homedir,
-          execVersion: 'GitHub Copilot CLI 1.0.118',
-        }),
-        /Copilot CLI entrypoint/,
-        `${scenario.name} must not resolve an entrypoint in Temp`,
+        };
+        assert.throws(
+          () => resolveCopilotEntrypoint(executable, options),
+          /Refusing to execute untrusted Copilot CLI executable/,
+          `${scenario.name} must reject before probing an untrusted executable`,
+        );
+        assert.deepEqual(
+          versionProbeCalls,
+          [],
+          `${scenario.name} must not probe an untrusted executable`,
+        );
+        assert.throws(
+          () => resolveCopilotEntrypoint(executable, {
+            ...options,
+            execVersion: versionProbeOutput,
+          }),
+          /Copilot CLI entrypoint/,
+          `${scenario.name} must not resolve an entrypoint in Temp`,
+        );
+        assert.deepEqual(
+          versionProbeCalls,
+          [],
+          `${scenario.name} with an injected version must not probe`,
+        );
+      }
+
+      const scenario = scenarios[0];
+      const mismatchedOverrideOptions = {
+        platform: process.platform,
+        arch: process.arch,
+        env: {
+          ...scenario.env,
+          COPILOT_EXE: path.join(tempRoot, 'different-copilot.exe'),
+        },
+        homedir: scenario.homedir,
+      };
+      versionProbeCalls.length = 0;
+      assert.throws(
+        () => resolveCopilotEntrypoint(executable, mismatchedOverrideOptions),
+        /Refusing to execute untrusted Copilot CLI executable/,
+        'a different COPILOT_EXE override must not authorize the probe',
       );
+      assert.deepEqual(versionProbeCalls, [], 'a mismatched override must not be probed');
+
+      const matchingOverride = process.platform === 'win32'
+        ? executable.toUpperCase()
+        : executable;
+      const matchingOverrideOptions = {
+        ...mismatchedOverrideOptions,
+        env: { ...scenario.env, COPILOT_EXE: matchingOverride },
+      };
+      versionProbeCalls.length = 0;
+      assert.throws(
+        () => resolveCopilotEntrypoint(executable, matchingOverrideOptions),
+        /Copilot CLI entrypoint for version 1\.0\.118 not found/,
+        'a matching COPILOT_EXE override may be probed',
+      );
+      assert.deepEqual(
+        versionProbeCalls,
+        [executable],
+        'a matching COPILOT_EXE override may authorize only its own probe',
+      );
+    } finally {
+      interceptVersionProbes = false;
+      versionProbeCalls.length = 0;
     }
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });

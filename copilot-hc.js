@@ -206,6 +206,17 @@ function isExpectedCopilotPathError(error) {
   return ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code);
 }
 
+function resolveComparablePath(candidate) {
+  const resolvedPath = path.resolve(candidate);
+  const realpathSync = fs.realpathSync.native || fs.realpathSync;
+  try {
+    return realpathSync(resolvedPath);
+  } catch (error) {
+    if (!isExpectedCopilotPathError(error)) throw error;
+    return resolvedPath;
+  }
+}
+
 function isCopilotCommandShim(candidate, platform) {
   return platform === 'win32' && typeof candidate === 'string' &&
     path.extname(candidate).toLowerCase() === '.cmd';
@@ -779,6 +790,22 @@ function resolveCopilotEntrypoint(executable, options = {}) {
   if (typeof execVersion === 'string') {
     versionOutput = execVersion;
   } else {
+    const configuredExecutable = env.COPILOT_EXE;
+    const matchesConfiguredExecutable =
+      typeof configuredExecutable === 'string' &&
+      Boolean(configuredExecutable.trim()) &&
+      typeof executable === 'string' &&
+      Boolean(executable.trim()) &&
+      resolveComparablePath(executable) === resolveComparablePath(configuredExecutable);
+    if (
+      !matchesConfiguredExecutable &&
+      !resolveTrustedCopilotFile(executable, context)
+    ) {
+      throw new Error(
+        `Refusing to execute untrusted Copilot CLI executable: ${executable}`,
+      );
+    }
+
     try {
       versionOutput = execFileSync(executable, ['--version'], {
         encoding: 'utf8',
