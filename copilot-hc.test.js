@@ -1,9 +1,37 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const rawMkdtempSync = fs.mkdtempSync;
+const originalMkdtempSync = fs.mkdtempSync.bind(fs);
+// Windows can return 8.3 temp paths; resolver results use canonical realpaths.
+fs.mkdtempSync = (...args) => (fs.realpathSync.native || fs.realpathSync)(originalMkdtempSync(...args));
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const childProcess = require('node:child_process');
+const { spawnSync } = childProcess;
+const pathLookupSubprocesses = [];
+const shimExecutionAttempts = [];
+const originalChildProcessMethods = {};
+for (const method of ['execFileSync', 'spawn', 'spawnSync']) {
+  const original = childProcess[method];
+  originalChildProcessMethods[method] = original;
+  childProcess[method] = function instrumentedSubprocess(command, ...args) {
+    const executable = path.basename(String(command)).toLowerCase();
+    if (executable === 'which' || executable === 'where.exe') {
+      pathLookupSubprocesses.push(`${method}:${executable}`);
+      throw Object.assign(new Error(`Unexpected PATH helper: ${executable}`), { code: 'ENOENT' });
+    }
+    if (executable === 'copilot.cmd') {
+      shimExecutionAttempts.push(String(command));
+      throw new Error('npm copilot.cmd shims must not execute');
+    }
+    return original.call(this, command, ...args);
+  };
+}
+const copilotApi = require('./copilot-hc.js');
+for (const [method, original] of Object.entries(originalChildProcessMethods)) {
+  childProcess[method] = original;
+}
 const {
   createRewriteState,
   rewrite,
@@ -16,32 +44,127 @@ const {
   findCopilotPathExecutables,
   findCopilotExecutable,
   resolveCopilotEntrypoint,
-} = require('./copilot-hc.js');
+  syncToolsCopilotExecutables,
+} = copilotApi;
 
 const ESC = String.fromCharCode(27);
 
-test('findCopilotExecutable rejects untrusted command-search results', () => {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-untrusted-'));
+test('findCopilotExecutable finds an absolute PATH candidate without subprocess lookup', () => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), 'copilot-path-search-'));
   try {
-    const executable = path.join(tempDir, process.platform === 'win32' ? 'copilot.exe' : 'copilot');
+    const pathDir = path.join(home, 'bin');
+    const executable = path.join(pathDir, process.platform === 'win32' ? 'copilot.exe' : 'copilot');
+    fs.mkdirSync(pathDir);
     fs.writeFileSync(executable, '');
     if (process.platform !== 'win32') fs.chmodSync(executable, 0o755);
 
-    const expectedCommand = process.platform === 'win32' ? 'where.exe' : 'which';
+    pathLookupSubprocesses.length = 0;
     const result = findCopilotExecutable({
       platform: process.platform,
-      env: { COPILOT_EXE: '', PATH: '' },
-      homedir: os.homedir(),
-      execFileSyncFn(command) {
-        assert.equal(command, expectedCommand);
-        return executable;
-      },
+      env: { COPILOT_EXE: '', PATH: pathDir },
+      homedir: home,
       fixedCandidates: [],
     });
 
-    assert.equal(result, '');
+    assert.equal(result, (fs.realpathSync.native || fs.realpathSync)(executable));
+    assert.deepEqual(pathLookupSubprocesses, []);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('findCopilotExecutable rejects untrusted PATH directories without subprocess lookup', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-untrusted-'));
+  try {
+    const home = fs.mkdtempSync(path.join(os.homedir(), 'copilot-untrusted-home-'));
+    try {
+      for (const platform of ['linux', 'win32']) {
+        const executable = path.join(tempDir, platform === 'win32' ? 'copilot.exe' : 'copilot');
+        fs.writeFileSync(executable, '');
+        if (platform !== 'win32') fs.chmodSync(executable, 0o755);
+
+        pathLookupSubprocesses.length = 0;
+        const result = findCopilotExecutable({
+          platform,
+          env: { COPILOT_EXE: '', PATH: tempDir },
+          homedir: home,
+          fixedCandidates: [],
+        });
+
+        assert.equal(result, '', `${platform} lookup must reject an untrusted PATH directory`);
+        assert.deepEqual(pathLookupSubprocesses, [], `${platform} lookup must not spawn a helper`);
+      }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('syncToolsCopilotExecutables atomically replaces same-size stale executables', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), 'copilot-sync-home-'));
+  const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-sync-target-'));
+  try {
+    const appData = path.join(home, 'AppData', 'Roaming');
+    const sourceExe = path.join(
+      appData,
+      'npm',
+      'node_modules',
+      '@github',
+      'copilot',
+      'node_modules',
+      '@github',
+      'copilot-win32-x64',
+      'copilot.exe',
+    );
+    const targetExe = path.join(targetDir, 'copilot.exe');
+    const oldBytes = Buffer.from('old exe');
+    const newBytes = Buffer.from('new exe');
+    assert.equal(oldBytes.length, newBytes.length);
+    fs.mkdirSync(path.dirname(sourceExe), { recursive: true });
+    fs.writeFileSync(sourceExe, newBytes);
+    fs.writeFileSync(targetExe, oldBytes);
+
+    const script = `
+      const fs = require('node:fs');
+      const originalRenameSync = fs.renameSync;
+      let renamed = null;
+      fs.renameSync = (source, target) => {
+        renamed = { source, target };
+        return originalRenameSync(source, target);
+      };
+      const { syncToolsCopilotExecutables } = require('./copilot-hc.js');
+      syncToolsCopilotExecutables(process.env.TEST_SOURCE, {
+        targets: [process.env.TEST_TARGET],
+      });
+      process.stdout.write(JSON.stringify(renamed));
+    `;
+    const result = spawnSync(process.execPath, ['-e', script], {
+      cwd: __dirname,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        APPDATA: appData,
+        COPILOT_EXE: '',
+        TEST_SOURCE: sourceExe,
+        TEST_TARGET: targetExe,
+      },
+    });
+
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.status, 0, result.stderr);
+    const rename = JSON.parse(result.stdout);
+    assert.equal(rename.target, targetExe);
+    assert.notEqual(rename.source, targetExe);
+    assert.equal(path.dirname(rename.source), targetDir);
+    assert.deepEqual(fs.readFileSync(targetExe), newBytes);
+    assert.deepEqual(fs.readdirSync(targetDir), ['copilot.exe']);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(targetDir, { recursive: true, force: true });
   }
 });
 
@@ -67,7 +190,7 @@ test('resolveCopilotHome honors COPILOT_HOME', () => {
 
 test('preserves --agent=<name> without adding the default orchestrator', async () => {
   await withTemporaryHome('copilot-hc-agent-flag-', async home => {
-    const copilotDir = path.join(home, 'fake-copilot');
+    const copilotDir = path.join(home, 'copilot-home');
     const capturePath = path.join(home, 'args.json');
     const fakeExecutable = path.join(copilotDir, 'copilot');
     fs.mkdirSync(copilotDir, { recursive: true });
@@ -82,7 +205,7 @@ test('preserves --agent=<name> without adding the default orchestrator', async (
       ...process.env,
       ARGS_OUT: capturePath,
       COPILOT_EXE: fakeExecutable,
-      COPILOT_HOME: path.join(home, 'copilot-home'),
+      COPILOT_HOME: copilotDir,
       COPILOT_CACHE_HOME: path.join(home, 'copilot-cache'),
       HOME: home,
       USERPROFILE: home,
@@ -125,10 +248,6 @@ test(
         platform: process.platform,
         env: { COPILOT_EXE: '', PATH: '' },
         homedir: home,
-        execFileSyncFn(command) {
-          assert.equal(command, 'which');
-          return '';
-        },
         fixedCandidates: [link],
       });
 
@@ -157,10 +276,6 @@ test(
         platform: 'win32',
         env: { COPILOT_EXE: '', PATH: pathDir },
         homedir: home,
-        execFileSyncFn(command) {
-          assert.equal(command, 'where.exe');
-          return executable;
-        },
         fixedCandidates: [],
       });
 
@@ -171,6 +286,48 @@ test(
     }
   },
 );
+
+test('findCopilotExecutable rejects POSIX PATH candidates without execute permission', () => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), 'copilot-posix-xok-'));
+  const pathDir = path.join(home, 'bin');
+  const platform = process.platform === 'win32' ? 'linux' : process.platform;
+  const executable = path.join(pathDir, 'copilot');
+  const originalAccessSync = fs.accessSync;
+  let executePermissionChecked = false;
+  try {
+    fs.mkdirSync(pathDir);
+    fs.writeFileSync(executable, '');
+    if (process.platform === 'win32') {
+      fs.accessSync = function accessSync(candidate, mode, ...args) {
+        if (
+          fs.realpathSync.native(candidate) === fs.realpathSync.native(executable) &&
+          (mode & fs.constants.X_OK) === fs.constants.X_OK
+        ) {
+          executePermissionChecked = true;
+          throw Object.assign(new Error('execute permission denied'), { code: 'EACCES' });
+        }
+        return originalAccessSync.call(this, candidate, mode, ...args);
+      };
+    } else {
+      fs.chmodSync(executable, 0o644);
+    }
+
+    const result = findCopilotExecutable({
+      platform,
+      env: { COPILOT_EXE: '', PATH: pathDir },
+      homedir: home,
+      fixedCandidates: [],
+    });
+
+    assert.equal(result, '', 'non-executable PATH candidate must be rejected');
+    if (process.platform === 'win32') {
+      assert.equal(executePermissionChecked, true, 'POSIX lookup must request X_OK');
+    }
+  } finally {
+    fs.accessSync = originalAccessSync;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test(
   'resolveCopilotEntrypoint accepts trusted npm shims and rejects temp or Downloads shims',
@@ -223,6 +380,11 @@ test(
         );
         fs.mkdirSync(path.dirname(entrypoint), { recursive: true });
         fs.writeFileSync(path.join(packageRoot, 'index.js'), '', 'utf8');
+        fs.writeFileSync(
+          path.join(packageRoot, 'package.json'),
+          JSON.stringify({ name: '@github/copilot', version: '1.0.118', main: 'index.js' }),
+          'utf8',
+        );
         fs.writeFileSync(entrypoint, '', 'utf8');
         fs.writeFileSync(
           shimPath,
@@ -247,20 +409,24 @@ test(
         };
 
         if (fixture.resolves) {
+          pathLookupSubprocesses.length = 0;
+          const shim = findCopilotExecutable({
+            platform: 'win32',
+            env,
+            homedir: home,
+            fixedCandidates: [],
+          });
+          assert.equal(shim, (fs.realpathSync.native || fs.realpathSync)(shimPath), `${fixture.name} should be discovered`);
+          assert.deepEqual(pathLookupSubprocesses, [], `${fixture.name} must not spawn where.exe`);
+
+          shimExecutionAttempts.length = 0;
+          const shimOptions = { ...options, execVersion: 'GitHub Copilot CLI 9.9.9' };
           assert.equal(
-            findCopilotExecutable({
-              platform: 'win32',
-              env,
-              homedir: home,
-              execFileSyncFn(command) {
-                assert.equal(command, 'where.exe');
-                return shimPath;
-              },
-              fixedCandidates: [],
-            }),
-            '',
-            `${fixture.name} must not be treated as a native executable`,
+            resolveCopilotEntrypoint(shim, shimOptions),
+            (fs.realpathSync.native || fs.realpathSync)(path.join(packageRoot, 'index.js')),
+            `${fixture.name} should bootstrap its verified npm package`,
           );
+          assert.deepEqual(shimExecutionAttempts, [], `${fixture.name} shim must not execute`);
           assert.equal(
             resolveCopilotEntrypoint(path.join(home, 'other', 'copilot.exe'), options),
             entrypoint,
@@ -281,6 +447,42 @@ test(
   },
 );
 
+test('resolveCopilotEntrypoint rejects cli-main.js and index.js symlinks outside the package root', () => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), 'copilot-entrypoint-symlink-home-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-entrypoint-symlink-target-'));
+  try {
+    const externalEntrypoint = path.join(tempRoot, 'outside.js');
+    fs.writeFileSync(externalEntrypoint, '', 'utf8');
+
+    for (const filename of ['cli-main.js', 'index.js']) {
+      const copilotHome = path.join(home, filename);
+      const packageDirectory = path.join(copilotHome, 'pkg', 'linux-x64', '1.2.3');
+      fs.mkdirSync(packageDirectory, { recursive: true });
+      fs.writeFileSync(
+        path.join(packageDirectory, 'package.json'),
+        JSON.stringify({ name: '@github/copilot', version: '1.2.3', main: filename }),
+        'utf8',
+      );
+      fs.symlinkSync(externalEntrypoint, path.join(packageDirectory, filename), 'file');
+
+      assert.throws(
+        () => resolveCopilotEntrypoint(path.join(home, 'launcher', 'copilot'), {
+          platform: 'linux',
+          arch: 'x64',
+          env: { COPILOT_HOME: copilotHome, PATH: '' },
+          homedir: home,
+          execVersion: '1.2.3',
+        }),
+        /entrypoint/,
+        `${filename} must not escape its canonical package root`,
+      );
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
 test('resolveCopilotEntrypoint resolves the Linux ARM64 XDG cache path', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-arm64-cache-test-'));
   try {
@@ -296,7 +498,7 @@ test('resolveCopilotEntrypoint resolves the Linux ARM64 XDG cache path', () => {
         homedir: tmpDir,
         execVersion: 'GitHub Copilot CLI 1.0.118',
       }),
-      expectedEntrypoint,
+      (fs.realpathSync.native || fs.realpathSync)(expectedEntrypoint),
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -465,6 +667,61 @@ test('resolveCopilotEntrypoint recognizes modern JavaScript package layouts', ()
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  }
+});
+
+test('resolveCopilotEntrypoint canonicalizes raw Windows 8.3 temporary paths', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const rawTempRoot = rawMkdtempSync(path.join(os.tmpdir(), 'copilot-hc-83-'));
+  try {
+    const longHome = path.join(rawTempRoot, 'copilot-hc-very-long-home-directory');
+    fs.mkdirSync(longHome);
+    const shortHome = childProcess.execFileSync(
+      'cmd.exe',
+      ['/d', '/c', 'for %I in ("' + longHome + '") do @echo %~sI'],
+      { encoding: 'utf8', windowsVerbatimArguments: true },
+    ).trim();
+    assert.ok(
+      shortHome.includes('~'),
+      `cmd.exe should return a real 8.3 path for ${longHome}, got ${shortHome}`,
+    );
+
+    const copilotHome = path.join(shortHome, '.copilot');
+    const packageDir = path.join(
+      copilotHome,
+      'pkg',
+      `win32-${process.arch}`,
+      '1.0.118',
+    );
+    const rawEntrypoint = path.join(packageDir, 'index.js');
+    fs.mkdirSync(path.dirname(rawEntrypoint), { recursive: true });
+    fs.writeFileSync(rawEntrypoint, '', 'utf8');
+
+    const canonicalEntrypoint = fs.realpathSync.native(rawEntrypoint);
+    const actualEntrypoint = resolveCopilotEntrypoint(
+      path.join(shortHome, 'bin', 'copilot.exe'),
+      {
+        platform: 'win32',
+        arch: process.arch,
+        env: {
+          HOME: shortHome,
+          COPILOT_HOME: copilotHome,
+          LOCALAPPDATA: path.join(shortHome, 'local-app-data'),
+          PATH: '',
+        },
+        homedir: shortHome,
+        execVersion: 'GitHub Copilot CLI 1.0.118',
+      },
+    );
+
+    assert.equal(
+      actualEntrypoint,
+      canonicalEntrypoint,
+      `raw temporary paths should resolve canonically to ${canonicalEntrypoint}`,
+    );
+  } finally {
+    fs.rmSync(rawTempRoot, { recursive: true, force: true });
   }
 });
 
@@ -1048,9 +1305,18 @@ fs.mkdirSync = function mkdirSync(candidate, ...args) {
   }
   return originalMkdirSync.call(this, candidate, ...args);
 };
+const virtualFiles = new Map();
+const fileKey = candidate => path.win32.resolve(String(candidate)).toLowerCase();
+const originalReadFileSync = fs.readFileSync;
+fs.readFileSync = function readFileSync(candidate, ...args) {
+  const contents = virtualFiles.get(fileKey(candidate));
+  if (contents) return contents;
+  return originalReadFileSync.call(this, candidate, ...args);
+};
 const originalCopyFileSync = fs.copyFileSync;
 fs.copyFileSync = function copyFileSync(source, destination, ...args) {
   if (isToolsPath(destination)) {
+    virtualFiles.set(fileKey(destination), originalReadFileSync.call(this, source));
     writes.push({
       operation: 'copy',
       source: String(source),
@@ -1060,6 +1326,25 @@ fs.copyFileSync = function copyFileSync(source, destination, ...args) {
     return undefined;
   }
   return originalCopyFileSync.call(this, source, destination, ...args);
+};
+const originalRenameSync = fs.renameSync;
+fs.renameSync = function renameSync(source, destination, ...args) {
+  if (isToolsPath(source) || isToolsPath(destination)) {
+    const contents = virtualFiles.get(fileKey(source));
+    if (!contents) {
+      throw Object.assign(new Error('Missing virtual file ' + source), { code: 'ENOENT' });
+    }
+    virtualFiles.delete(fileKey(source));
+    virtualFiles.set(fileKey(destination), contents);
+    writes.push({
+      operation: 'rename',
+      source: String(source),
+      destination: String(destination),
+    });
+    saveWrites();
+    return undefined;
+  }
+  return originalRenameSync.call(this, source, destination, ...args);
 };
 childProcess.spawnSync = (...args) => {
   const updateArgs = args[1];
@@ -1167,13 +1452,29 @@ childProcess.spawnSync = (...args) => {
     const copyDestinations = verifiedUpdate.writes
       .filter(write => write.operation === 'copy')
       .map(write => path.win32.resolve(write.destination).toLowerCase());
+    const renameDestinations = verifiedUpdate.writes
+      .filter(write => write.operation === 'rename')
+      .map(write => path.win32.resolve(write.destination).toLowerCase());
     if (process.platform === 'win32') {
-      assert.deepEqual(copyDestinations, [
+      const expectedTargets = [
         path.win32.resolve('C:\\', 'Tools', 'CopilotCLI', 'bin', 'copilot.exe').toLowerCase(),
         path.win32.resolve('C:\\', 'Tools', 'CopilotCLI', 'copilot.exe').toLowerCase(),
-      ]);
+      ];
+      assert.deepEqual(renameDestinations, expectedTargets);
+      assert.deepEqual(
+        copyDestinations.map(destination => path.win32.dirname(destination)),
+        expectedTargets.map(destination => path.win32.dirname(destination)),
+      );
+      assert.ok(
+        copyDestinations.every(destination =>
+          path.win32.basename(destination).startsWith('.copilot.exe.') &&
+          path.win32.basename(destination).endsWith('.tmp'),
+        ),
+        'verified executable bytes must be copied to adjacent temporary files before rename',
+      );
     } else {
       assert.deepEqual(copyDestinations, []);
+      assert.deepEqual(renameDestinations, []);
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2065,4 +2366,35 @@ test('buildInitialCliArgs and resolveChildCopilotAllowAll bypass permissions by 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('buildInitialCliArgs respects -- as end-of-options', () => {
+  const { buildInitialCliArgs, resolveChildCopilotAllowAll } = require('./copilot-hc.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-end-of-options-'));
+  try {
+    const rawArgs = ['--', '--agent', '--no-allow-all', '--help'];
+    const actualArgs = buildInitialCliArgs(rawArgs, { cwd: tmpDir, env: {} });
+    const separatorIndex = actualArgs.indexOf('--');
+    assert.notEqual(separatorIndex, -1, 'raw end-of-options marker must be preserved');
+    assert.deepEqual(
+      actualArgs.slice(0, 3),
+      ['--agent', 'orchestrator', '--allow-all'],
+      `defaults must be injected before -- for ${JSON.stringify(rawArgs)}`,
+    );
+    assert.deepEqual(
+      actualArgs.slice(separatorIndex),
+      rawArgs,
+      `option-like positional args must be preserved: ${JSON.stringify(rawArgs)}`,
+    );
+
+    const positionalApproval = ['--', '--assisted-approval'];
+    assert.equal(
+      resolveChildCopilotAllowAll(positionalApproval, {}),
+      'true',
+      `--assisted-approval after -- must be positional: ${JSON.stringify(positionalApproval)}`,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 // Fixed/PATH/shim tests own distinct trust boundaries; the update fixture stays under trusted home, not temp.
