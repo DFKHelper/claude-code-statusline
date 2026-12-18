@@ -23,6 +23,40 @@
 // their own too, since the statusline command's stdout is only ever piped
 // through copilot.exe (and, if installed, the copilot-hc.js wrapper).
 
+const fs = require('node:fs');
+
+function sanitizeFolderLabel(value) {
+  return typeof value === 'string'
+    ? value.replace(/[\x00-\x1f\x7f/\\]/g, '').trim()
+    : '';
+}
+
+function readOriginalFolder(ephemeralRoot) {
+  try {
+    if (!fs.lstatSync(ephemeralRoot).isDirectory()) return '';
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) return '';
+    throw error;
+  }
+
+  for (const [fileName, extract] of [
+    ['.orig_folder', contents => contents.split(/\r?\n/, 1)[0]],
+    ['.session.meta', contents => contents.match(/^WORKSPACE=([^\r\n]*)$/m)?.[1] || ''],
+  ]) {
+    try {
+      const metadataPath = `${ephemeralRoot}/${fileName}`;
+      const stat = fs.lstatSync(metadataPath);
+      // limit: skip metadata over 4 KiB; revisit when the session metadata format grows.
+      if (!stat.isFile() || stat.size > 4096) continue;
+      const folder = sanitizeFolderLabel(extract(fs.readFileSync(metadataPath, 'utf8')));
+      if (folder) return folder;
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
+    }
+  }
+  return '';
+}
+
 // Hard exit after 1s in case stdin never closes (prevents process accumulation)
 setTimeout(() => process.exit(0), 1000).unref();
 
@@ -35,6 +69,7 @@ const FG = {
   orange:  '\x1b[38;2;255;170;40m',   // context % used: high / cwd
   red:     '\x1b[38;2;255;60;90m',    // context % used: critical / AC!!
   teal:    '\x1b[38;2;0;255;213m',    // off-peak marker
+  ec2:     '\x1b[1;38;2;255;16;240m', // EC2 footer badge
   gray:    '\x1b[38;2;220;224;230m',  // separators
   reset:   '\x1b[0m',
 };
@@ -91,8 +126,30 @@ process.stdin.on('end', () => {
       modelStr += ' (' + (EFFORT_ABBREV[effortRaw.toLowerCase()] || effortRaw) + ')';
     }
 
-    const rawCwd = j?.cwd || j?.workspace?.current_dir || j?.workspace?.currentDir || '';
-    cwdStr = rawCwd ? rawCwd.split(/[\\/]/).filter(Boolean).pop() || rawCwd : '';
+    const rawCwd = j?.cwd || j?.workspace?.current_dir || j?.workspace?.currentDir
+      || j?.workspace?.project_dir || j?.workspace?.projectDir || '';
+    const cwdPath = typeof rawCwd === 'string' ? rawCwd : '';
+    const cwdLeaf = cwdPath ? cwdPath.split(/[\\/]/).filter(Boolean).pop() || cwdPath : '';
+    const ephemeralMatch = cwdPath.match(/^(\/(?:dev\/shm|tmp)\/copilot-ec2-[^/]+)(?:\/(.*))?$/);
+    let origFolder = ephemeralMatch ? readOriginalFolder(ephemeralMatch[1]) : '';
+    if (!origFolder) {
+      origFolder = sanitizeFolderLabel(
+        (process.env.COPILOT_ORIG_FOLDER || process.env.CLAUDE_ORIG_FOLDER || '').trim()
+      );
+    }
+
+    if (!cwdPath) {
+      cwdStr = origFolder;
+    } else if (ephemeralMatch) {
+      const relativeCwd = (ephemeralMatch[2] || '').replace(/\/+$/, '');
+      if (!relativeCwd || relativeCwd === 'workspace' || (cwdLeaf === 'workspace' && origFolder)) {
+        cwdStr = origFolder;
+      } else {
+        cwdStr = cwdLeaf;
+      }
+    } else {
+      cwdStr = cwdLeaf;
+    }
 
     // Tiered by absolute token count: green under 250K, yellow under 1M,
     // red (M-scale) at 1M+. total_input_tokens is normally bounded by the
@@ -184,7 +241,26 @@ process.stdin.on('end', () => {
   if (cwdStr)     parts.push(FG.orange + cwdStr + FG.reset);
   if (tok)        parts.push(tok);
 
-  process.stdout.write(parts.join(' ' + FG.gray + '|' + FG.reset + ' '));
+  let footer = parts.join(' ' + FG.gray + '|' + FG.reset + ' ');
+  if (process.platform === 'linux') {
+    const columns = [
+      process.stdout.columns,
+      process.stderr.columns,
+      process.env.COLUMNS,
+    ].map(value => typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : value)
+      .find(value => Number.isSafeInteger(value) && value > 0);
+    const visibleWidth = Array.from(footer.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''))
+      .reduce((width, char) => width + (char.codePointAt(0) > 0x7f ? 2 : 1), 0);
+    const badge = FG.ec2 + 'EC2' + FG.reset;
+    if (columns !== undefined) {
+      const gap = columns - visibleWidth - 3;
+      if (gap >= 1) footer += ' '.repeat(gap) + badge;
+    } else {
+      footer += ` ${FG.gray}|${FG.reset} ${badge}`;
+    }
+  }
+
+  process.stdout.write(footer);
   process.exit(0);
 });
 

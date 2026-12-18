@@ -35,6 +35,7 @@
 | `AC!!` | Auto-compact imminent (≤ 20% context remaining) | Yellow → orange → red |
 | `PEAK` / `🌙` | API peak hours (5–11 AM Pacific, Mon–Fri) | Yellow (peak) / teal (off-peak) |
 | `my-project` | Working directory, last path segment | Orange |
+| `EC2` | EC2/Linux footer badge | Bold magenta, right-aligned when terminal width is known and space permits |
 
 The peak/off-peak indicator includes a live countdown to the next state change.
 
@@ -106,7 +107,7 @@ Copilot CLI's built-in themes (`default`, `github`, `dim`, `high-contrast`, `col
 - **Foreground resets** (`39`, `0`, and bare SGR resets) become explicit white, so uncolored text remains high contrast even when the terminal's default-color handling is unavailable.
 - **Dark gray backgrounds** are left untouched (passed through unchanged). Copilot's overall canvas background is already forced to pure black via the separate OSC 11 rewrite below, so panel backgrounds (e.g. the prompt input box, `~20,27,34`) keep their natural, slightly-lighter tone — this is what makes the box's right edge read as a border, since that edge has no explicit border glyph and relies purely on background contrast against the canvas. Mid/light gray and near-white backgrounds are safely darkened so delayed redraws or light themes cannot turn the canvas white or create unreadable white-on-white text collisions.
 - **Non-gray hues** (diff green/red, status line colors, etc.) get a saturation + lightness boost for a vivid neon look, capped so text stays readable and backgrounds stay dark enough for overlaid text.
-- **Your own submitted prompt line** (`❯ <text>` in the feed) is detected by its distinct near-white RGB(240,246,252) and recolored to bright neon teal, so your messages visually stand out from Copilot's replies.
+- **Your own submitted prompt line** (`❯ <text>` in the feed) is detected by its distinct near-white RGB(240,246,252) and recolored to bright teal RGB(0,255,213) (`#00FFD5`, `ESC[38;2;0;255;213m`). The shared rewrite in `copilot-hc.js` is used by `copilot-hc-preload.cjs`. Set `COLORTERM=truecolor` in the Copilot session environment so the terminal advertises 24-bit color support; preserve the terminal-provided `TERM` value.
 - **OSC 10/11 & Color Scheme Interception**: Terminal color/theme queries (`\x1b[?996n`, `\x1b]11;?`, `\x1b]10;?`) are intercepted and answered immediately with dark-mode parameters (`\x1b[?997;1n`, black background, white foreground). This prevents newer versions (v1.0.84-6+) from timing out and falling back to native OS light themes.
 - **Supervised `/restart` Lifecycle**: Runs Copilot under supervision (`COPILOT_SUPERVISED="1"` and `COPILOT_LOADER_PID`), catching exit code `75` on `/restart` and seamlessly respawning the PTY session with session state intact, so statusline and high-contrast improvements persist across restarts.
 
@@ -143,8 +144,43 @@ All the brightness/saturation constants live near the top of the file (`DARK_BAC
 - The wrapper only rewrites color-related SGR/OSC sequences (including foreground resets/defaults); it does not otherwise alter Copilot CLI's behavior, input handling, or output content.
 - If Copilot CLI changes its internal color palette in a future version, the specific RGB values referenced here (e.g. the user-prompt-line detection color `240,246,252`) may need to be re-captured. To recapture, spawn `copilot.exe` directly under `node-pty` and dump the raw byte stream to a file (see the constants/comments in `copilot-hc.js` for the exact colors currently matched).
 
----
+### EC2 deployment and runtime verification
 
+The EC2 status line command belongs in `~/.copilot/settings.json` (not the Copilot-managed
+`config.json`). The prompt recoloring runs only when Copilot itself is started through
+`copilot-hc.js`; `copilot-hc-preload.cjs` uses that wrapper's shared ANSI rewrite. On EC2,
+configure `COLORTERM=truecolor` in the persistent session launcher before it starts a new
+Copilot session. Keep the existing `TERM` value. Existing sessions retain their old
+environment and must be restarted to inherit the change.
+
+From PowerShell on the workstation, deploy the exact local source files and README:
+
+```powershell
+scp -o BatchMode=yes C:/Projects/claude-statusline/statusline.js C:/Projects/claude-statusline/copilot-hc.js C:/Projects/claude-statusline/copilot-hc-preload.cjs C:/Projects/claude-statusline/README.md ec2:/opt/projects/claude-statusline/
+ssh ec2 'cd /opt/projects/claude-statusline && sha256sum statusline.js copilot-hc.js copilot-hc-preload.cjs README.md && node --check statusline.js && node --check copilot-hc.js && node --check copilot-hc-preload.cjs'
+```
+
+Verify the configured command and truecolor environment in a newly launched session:
+
+```bash
+jq -r '.statusLine.command' ~/.copilot/settings.json
+printf 'COLORTERM=%s TERM=%s\n' "$COLORTERM" "$TERM"
+```
+
+The status line's `EC2` badge is appended on Linux when a usable terminal width is
+available (`stdout.columns`, `stderr.columns`, or `COLUMNS`) and at least one padding
+space fits; the badge is placed at the right edge. A deterministic rendering probe is:
+
+```bash
+printf '%s' '{"cwd":"/opt/projects/claude-statusline","model":{"display_name":"EC2"},"context_window":{"current_context_tokens":12000,"displayed_context_limit":128000}}' |
+  COLUMNS=100 node /opt/projects/claude-statusline/statusline.js
+```
+
+The visible output should end with the right-aligned `EC2` badge. In a new wrapper-backed
+Copilot session, submit a prompt and confirm its foreground sequence is
+`ESC[38;2;0;255;213m`.
+
+---
 ## Install script and backups
 
 `node install.js` adds the `statusLine` entry to both `~/.claude/settings.json` and `~/.copilot/settings.json`, keeping every other setting. On Windows, it also automatically installs the `copilot` shell function into your active PowerShell profiles (including OneDrive-redirected Documents paths) and Git Bash `~/.bashrc` so `copilot-hc.js` wraps Copilot CLI out of the box.
