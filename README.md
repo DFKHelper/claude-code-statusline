@@ -144,6 +144,17 @@ All the brightness/saturation constants live near the top of the file (`DARK_BAC
 - The wrapper only rewrites color-related SGR/OSC sequences (including foreground resets/defaults); it does not otherwise alter Copilot CLI's behavior, input handling, or output content.
 - If Copilot CLI changes its internal color palette in a future version, the specific RGB values referenced here (e.g. the user-prompt-line detection color `240,246,252`) may need to be re-captured. To recapture, spawn `copilot.exe` directly under `node-pty` and dump the raw byte stream to a file (see the constants/comments in `copilot-hc.js` for the exact colors currently matched).
 
+#### Old-session cleanup (off by default)
+
+The wrapper deletes nothing from your Copilot home unless you opt in. Set `COPILOT_HC_SESSION_CLEANUP` to a recognized truthy value such as `1`; unset, empty, or unrecognized values delete nothing.
+
+When enabled, the wrapper's periodic maintenance removes:
+
+- `session-state` directories older than 60 days;
+- wrapper-owned history files (command history, mention history, initialization markers, owner markers) whose owning wrapper process is gone and that have not changed for 7 days.
+
+If the installed Copilot CLI layout is not recognized, the launcher prints one `[copilot-hc] Unsupported Copilot CLI layout` line and starts plain Copilot CLI without patches. An executable it refuses as untrusted is never started plain.
+
 ### EC2 deployment and runtime verification
 
 The EC2 status line command belongs in `~/.copilot/settings.json` (not the Copilot-managed

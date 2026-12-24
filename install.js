@@ -140,7 +140,7 @@ function installShellWrappers() {
 
   const bashScript = hcScript.replace(/\\/g, '/');
   const bashNode = nodeExe.replace(/\\/g, '/');
-  const bashAlias = `\nexport COPILOT_ALLOW_ALL="\${COPILOT_ALLOW_ALL:-true}"\nalias copilot='${bashNode} "${bashScript}"'\n`;
+  const bashAlias = `\nexport COPILOT_ALLOW_ALL="\${COPILOT_ALLOW_ALL:-true}"\nalias copilot='"${bashNode}" "${bashScript}"'\n`;
 
   const home = os.homedir();
   const candidates = [];

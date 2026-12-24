@@ -34,3 +34,13 @@ Unchanged native limitation: unrelated explicit-session mention writes
 can still create the conflicting directory at the original global home.
 Follow-up owner: repository maintainers, keep the opt-in actual-addon
 regression in the Windows release verification gate.
+
+## 2026-12-23: fixture and run constraints in copilot-hc tests
+
+`touchInstanceHistoryFile` only re-times files that already exist (ENOENT
+returns false). Fixtures must create the instance history file and owner
+marker first, with an owner pid that has exited.
+
+Run the suite with HOME, USERPROFILE and COPILOT_HOME pointing at a
+throwaway folder outside the OS temp directory: the launcher refuses Temp
+paths as untrusted, so a home inside Temp fails 17 unrelated tests.

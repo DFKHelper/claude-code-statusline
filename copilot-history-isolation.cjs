@@ -152,8 +152,15 @@ function installPreload() {
   };
 }
 
+// Deleting wrapper histories is opt-in, mirroring COPILOT_HC_SESSION_CLEANUP in copilot-hc.js.
+function pruneOldInstanceHistoryFiles(home, now = Date.now(), activeInstanceId = null) {
+  const value = String(process.env.COPILOT_HC_SESSION_CLEANUP ?? '').trim().toLowerCase();
+  if (!['true', '1', 'yes', 'on', 'y'].includes(value)) return 0;
+  return storage.pruneOldInstanceHistoryFiles(home, now, activeInstanceId);
+}
+
 module.exports = {
-  pruneOldInstanceHistoryFiles: storage.pruneOldInstanceHistoryFiles,
+  pruneOldInstanceHistoryFiles,
   touchInstanceHistoryFile: storage.touchInstanceHistoryFile,
   wrapHistoryApi,
 };

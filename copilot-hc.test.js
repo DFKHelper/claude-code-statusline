@@ -916,7 +916,7 @@ test('resolveCopilotEntrypoint recognizes modern JavaScript package layouts', ()
 
 test('resolveCopilotEntrypoint canonicalizes raw Windows 8.3 home paths', {
   skip: process.platform !== 'win32',
-}, () => {
+}, (t) => {
   const rawHomeRoot = rawMkdtempSync(path.join(os.homedir(), 'copilot-hc-83-'));
   try {
     const longHome = path.join(rawHomeRoot, 'copilot-hc-very-long-home-directory');
@@ -929,6 +929,10 @@ test('resolveCopilotEntrypoint canonicalizes raw Windows 8.3 home paths', {
     const hasShortNameComponent = shortHome
       .split(/[\\/]/)
       .some(component => /~\d+(?:\.[^.]*)?$/i.test(component));
+    if (!hasShortNameComponent && shortHome.toLowerCase() === longHome.toLowerCase()) {
+      t.skip(`this volume returns no 8.3 short name for ${longHome}`);
+      return;
+    }
     assert.ok(
       hasShortNameComponent,
       `cmd.exe should return an 8.3 path component for ${longHome}, got ${shortHome}`,
@@ -2423,13 +2427,158 @@ test('mention mirror preserves native global and local history in the same home'
   }
 });
 
+function oldSessionSurvivesMaintenance(cleanupValue) {
+  const { runPeriodicCopilotMaintenance } = require('./copilot-hc.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-hc-cleanup-gate-'));
+  const originalCopilotHome = process.env.COPILOT_HOME;
+  const originalCleanup = process.env.COPILOT_HC_SESSION_CLEANUP;
+  try {
+    process.env.COPILOT_HOME = tmpDir;
+    if (cleanupValue === undefined) delete process.env.COPILOT_HC_SESSION_CLEANUP;
+    else process.env.COPILOT_HC_SESSION_CLEANUP = cleanupValue;
+    const sessionDir = path.join(tmpDir, 'session-state', 'old-session');
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, 'events.jsonl'), '{}', 'utf8');
+    const oldTime = new Date(Date.now() - 61 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(sessionDir, oldTime, oldTime);
+    runPeriodicCopilotMaintenance(null);
+    return fs.existsSync(sessionDir);
+  } finally {
+    if (originalCopilotHome === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = originalCopilotHome;
+    if (originalCleanup === undefined) delete process.env.COPILOT_HC_SESSION_CLEANUP;
+    else process.env.COPILOT_HC_SESSION_CLEANUP = originalCleanup;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+test('session-state cleanup deletes nothing when unset, empty or unrecognized', () => {
+  assert.equal(oldSessionSurvivesMaintenance(undefined), true, 'unset must keep old sessions');
+  assert.equal(oldSessionSurvivesMaintenance(''), true, 'empty must keep old sessions');
+  assert.equal(oldSessionSurvivesMaintenance('maybe'), true, 'unrecognized must keep old sessions');
+});
+
+test('session-state cleanup still prunes sessions older than 60 days when opted in', () => {
+  assert.equal(oldSessionSurvivesMaintenance('1'), false, 'opt-in must prune old sessions');
+});
+
+test('maintenance under test spawns no process killer, even when platform is win32', () => {
+  const childProcess = require('node:child_process');
+  const { runPeriodicCopilotMaintenance } = require('./copilot-hc.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-hc-no-killer-'));
+  const originalCopilotHome = process.env.COPILOT_HOME;
+  const originalExec = childProcess.exec;
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  const launched = [];
+  try {
+    process.env.COPILOT_HOME = tmpDir;
+    childProcess.exec = (command, ...rest) => {
+      launched.push(String(command));
+      const callback = rest.find(arg => typeof arg === 'function');
+      if (callback) callback(null, '', '');
+      return {};
+    };
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    runPeriodicCopilotMaintenance(null);
+  } finally {
+    Object.defineProperty(process, 'platform', platformDescriptor);
+    childProcess.exec = originalExec;
+    if (originalCopilotHome === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = originalCopilotHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  const killers = launched.filter(command => /powershell|Stop-Process|taskkill|conhost/i.test(command));
+  assert.deepEqual(killers, [], 'maintenance must never launch a process killer');
+});
+
+test('exported history prune deletes nothing unless session cleanup is opted in', () => {
+  const { pruneOldInstanceHistoryFiles, touchInstanceHistoryFile } = require('./copilot-history-isolation.cjs');
+  const { instanceHistoryPath, wrapperHistoryHome } = require('./copilot-history-storage.cjs');
+  const { randomUUID } = require('node:crypto');
+  const { spawnSync } = require('node:child_process');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-hc-prune-gate-'));
+  const originalCleanup = process.env.COPILOT_HC_SESSION_CLEANUP;
+  const instanceId = `copilot-hc-${process.pid}-${randomUUID()}`;
+  const now = Date.now();
+  const staleTime = now - 365 * 24 * 60 * 60 * 1000;
+  // An exited child (spawnSync reaps it) gives a pid that process.kill(pid, 0) reports as ESRCH.
+  const deadOwnerPid = spawnSync(process.execPath, ['-e', '']).pid;
+  const historyFile = instanceHistoryPath(tmpDir, instanceId);
+  const markerFile = path.join(wrapperHistoryHome(tmpDir), 'owners', `${instanceId}.json`);
+  try {
+    fs.mkdirSync(path.dirname(historyFile), { recursive: true });
+    fs.writeFileSync(historyFile, '{}', 'utf8');
+    fs.mkdirSync(path.dirname(markerFile), { recursive: true });
+    fs.writeFileSync(
+      markerFile,
+      JSON.stringify({ version: 1, instanceId, ownerPid: deadOwnerPid, ownerToken: randomUUID() }),
+      'utf8',
+    );
+    touchInstanceHistoryFile(tmpDir, instanceId, staleTime);
+    delete process.env.COPILOT_HC_SESSION_CLEANUP;
+    assert.equal(pruneOldInstanceHistoryFiles(tmpDir, now, null), 0, 'unset must delete nothing');
+    assert.equal(fs.existsSync(historyFile), true, 'unset must keep the stale history file');
+    process.env.COPILOT_HC_SESSION_CLEANUP = 'maybe';
+    assert.equal(pruneOldInstanceHistoryFiles(tmpDir, now, null), 0, 'unrecognized must delete nothing');
+    assert.equal(fs.existsSync(historyFile), true, 'unrecognized must keep the stale history file');
+    process.env.COPILOT_HC_SESSION_CLEANUP = '1';
+    assert.ok(pruneOldInstanceHistoryFiles(tmpDir, now, null) >= 1, 'opt-in must prune the stale file');
+    assert.equal(fs.existsSync(historyFile), false, 'opt-in must remove the stale history file');
+  } finally {
+    if (originalCleanup === undefined) delete process.env.COPILOT_HC_SESSION_CLEANUP;
+    else process.env.COPILOT_HC_SESSION_CLEANUP = originalCleanup;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('unsupported Copilot CLI layouts start plain Copilot with a one-line message', () => {
+  const { resolveLaunchTarget } = require('./copilot-hc.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-hc-launch-target-'));
+  try {
+    const exe = path.join(tmpDir, 'copilot.exe');
+    fs.writeFileSync(exe, '', 'utf8');
+    const target = resolveLaunchTarget(exe, {
+      execVersion: 'GitHub Copilot CLI 9.9.9',
+      platform: process.platform,
+      arch: process.arch,
+      env: { LOCALAPPDATA: tmpDir, COPILOT_CACHE_HOME: tmpDir },
+      homedir: tmpDir,
+    });
+    assert.equal(target.plain, true);
+    assert.equal(target.entrypoint, exe);
+    assert.equal(target.message.split('\n').length, 1, 'fallback message must be one line');
+    assert.match(target.message, /starting plain Copilot CLI/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('untrusted Copilot CLI executables are still refused, never started plain', () => {
+  const { resolveLaunchTarget } = require('./copilot-hc.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-hc-launch-untrusted-'));
+  try {
+    const exe = path.join(tmpDir, 'copilot.exe');
+    fs.writeFileSync(exe, '', 'utf8');
+    assert.throws(() => resolveLaunchTarget(exe, {
+      platform: process.platform,
+      arch: process.arch,
+      env: { LOCALAPPDATA: tmpDir, COPILOT_CACHE_HOME: tmpDir },
+      homedir: tmpDir,
+    }), /untrusted/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('maintenance keeps the active history fresh and prunes only stale wrapper histories', t => {
   const { runPeriodicCopilotMaintenance } = require('./copilot-hc.js');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-history-maintenance-'));
   const originalHomedir = os.homedir;
   const originalCopilotHome = process.env.COPILOT_HOME;
+  const originalCleanup = process.env.COPILOT_HC_SESSION_CLEANUP;
   try {
     delete process.env.COPILOT_HOME;
+    process.env.COPILOT_HC_SESSION_CLEANUP = '1';
     os.homedir = () => tmpDir;
     const copilotHome = path.join(tmpDir, '.copilot');
     const historyDir = path.join(copilotHome, 'command-history-state');
@@ -2477,6 +2626,8 @@ test('maintenance keeps the active history fresh and prunes only stale wrapper h
     assert.equal(fs.existsSync(staleFile), false, 'stale wrapper history must be pruned');
     assert.ok(fs.existsSync(unrelatedFile), 'non-wrapper Copilot histories must be left alone');
   } finally {
+    if (originalCleanup === undefined) delete process.env.COPILOT_HC_SESSION_CLEANUP;
+    else process.env.COPILOT_HC_SESSION_CLEANUP = originalCleanup;
     if (originalCopilotHome === undefined) delete process.env.COPILOT_HOME;
     else process.env.COPILOT_HOME = originalCopilotHome;
     os.homedir = originalHomedir;

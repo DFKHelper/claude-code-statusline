@@ -320,10 +320,14 @@ test('prunes only expired instance artifacts after positive owner-death confirma
         : 'EPERM';
       throw error;
     };
+    const originalCleanup = process.env.COPILOT_HC_SESSION_CLEANUP;
+    process.env.COPILOT_HC_SESSION_CLEANUP = '1';
     try {
       pruneOldInstanceHistoryFiles(home, now, currentId);
     } finally {
       process.kill = originalKill;
+      if (originalCleanup === undefined) delete process.env.COPILOT_HC_SESSION_CLEANUP;
+      else process.env.COPILOT_HC_SESSION_CLEANUP = originalCleanup;
     }
 
     for (const file of currentFiles) assert.equal(fs.existsSync(file), true);

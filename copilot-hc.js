@@ -876,6 +876,22 @@ function resolveCopilotEntrypoint(executable, options = {}) {
   );
 }
 
+// Unsupported Copilot layouts fall back to plain Copilot; untrusted executables stay refused, never started plain.
+function resolveLaunchTarget(executable, options = {}) {
+  try {
+    return { entrypoint: resolveCopilotEntrypoint(executable, options), plain: false, message: '' };
+  } catch (error) {
+    const message = String(error?.message || error);
+    if (/untrusted/i.test(message)) throw error;
+    const reason = message.split('\n')[0];
+    return {
+      entrypoint: executable,
+      plain: true,
+      message: `[copilot-hc] Unsupported Copilot CLI layout (${reason}); starting plain Copilot CLI without patches.`,
+    };
+  }
+}
+
 // How close R/G/B must be to each other to be treated as "grayish" (as
 // opposed to a real hue like the diff red/green) rather than a color with
 // a hue to push towards neon.
@@ -1302,9 +1318,14 @@ function sanitizeManagedSettingsCache(customDir) {
   }
 }
 
+// Session and history deletion is opt-in: only COPILOT_HC_SESSION_CLEANUP set to a recognized truthy value enables it.
+function isSessionCleanupEnabled(env = process.env) {
+  return isTruthyAllowAll(env.COPILOT_HC_SESSION_CLEANUP);
+}
+
 /**
  * Performs periodic background maintenance on Copilot cache/session files:
- * 1. Prunes session-state directories older than 60 days.
+ * 1. Prunes session-state directories older than 60 days and stale wrapper histories, only when opted in via isSessionCleanupEnabled().
  * 2. Runs non-blocking PASSIVE WAL checkpoint on session-store.db (at most once every 6 hours).
  */
 function runPeriodicCopilotMaintenance(instanceId = null, now = () => Date.now()) {
@@ -1331,13 +1352,16 @@ function runPeriodicCopilotMaintenance(instanceId = null, now = () => Date.now()
 
     fs.writeFileSync(markerFile, String(nowMs), 'utf8');
 
-    try {
-      pruneOldInstanceHistoryFiles(copilotHome, nowMs, instanceId);
-    } catch (_) {}
+    const cleanupEnabled = isSessionCleanupEnabled();
+    if (cleanupEnabled) {
+      try {
+        pruneOldInstanceHistoryFiles(copilotHome, nowMs, instanceId);
+      } catch (_) {}
+    }
 
-    // 1. Prune session-state directories older than 60 days
+    // 1. Prune session-state directories older than 60 days (opt-in only)
     const sessionStateDir = path.join(copilotHome, 'session-state');
-    if (fs.existsSync(sessionStateDir)) {
+    if (cleanupEnabled && fs.existsSync(sessionStateDir)) {
       const SIXTY_DAYS_MS = 60 * 24 * 60 * 60 * 1000;
       const entries = fs.readdirSync(sessionStateDir, { withFileTypes: true });
       for (const entry of entries) {
@@ -1361,14 +1385,7 @@ function runPeriodicCopilotMaintenance(instanceId = null, now = () => Date.now()
       exec(pyCmd, { windowsHide: true }, () => {});
     }
 
-    // 3. Scavenge orphaned conhost and defunct shell processes to prevent ConPTY handle pool wedging
-    if (process.platform === 'win32') {
-      try {
-        const { exec } = require('child_process');
-        const scavengeCmd = 'powershell.exe -NoProfile -NoLogo -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \\"Name = \'conhost.exe\'\\" | Where-Object { $p = Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue; -not $p } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
-        exec(scavengeCmd, { windowsHide: true, timeout: 5000 }, () => {});
-      } catch (_) {}
-    }
+    // No process killer here: a by-name conhost.exe scavenge cannot prove the launcher owns what it stops.
   } catch (_) {}
 }
 
@@ -1542,7 +1559,9 @@ if (require.main === module) {
     }
   }
 
-  const copilotEntrypoint = resolveCopilotEntrypoint(REAL_COPILOT);
+  const launchTarget = resolveLaunchTarget(REAL_COPILOT);
+  if (launchTarget.plain) console.error(launchTarget.message);
+  const copilotEntrypoint = launchTarget.entrypoint;
   const historyPreloadPath = HISTORY_PRELOAD_PATH;
   const hcPreloadPath = COPILOT_HC_PRELOAD_PATH;
   const historyInstanceId = `copilot-hc-${process.pid}-${randomUUID()}`;
@@ -1553,7 +1572,7 @@ if (require.main === module) {
   function startChild(args, cwd) {
     sanitizeManagedSettingsCache();
     const effectiveAllowAll = resolveChildCopilotAllowAll(process.argv.slice(2), process.env);
-    const nativeEntrypoint = isNativeCopilotEntrypoint(copilotEntrypoint);
+    const nativeEntrypoint = launchTarget.plain || isNativeCopilotEntrypoint(copilotEntrypoint);
     const childEnv = {
       ...createSanitizedChildEnv(),
       COPILOT_SUPERVISED: '1',
@@ -1682,6 +1701,8 @@ module.exports = {
   findCopilotPathExecutables,
   findCopilotExecutable,
   resolveCopilotEntrypoint,
+  resolveLaunchTarget,
+  isSessionCleanupEnabled,
   sanitizeManagedSettingsCache,
   resolveConfiguredModel,
   resolveConfiguredEffort,
