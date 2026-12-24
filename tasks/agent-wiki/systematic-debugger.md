@@ -44,3 +44,25 @@ marker first, with an owner pid that has exited.
 Run the suite with HOME, USERPROFILE and COPILOT_HOME pointing at a
 throwaway folder outside the OS temp directory: the launcher refuses Temp
 paths as untrusted, so a home inside Temp fails 17 unrelated tests.
+
+## 2026-12-23: Copilot "Unsupported Copilot CLI layout" on 1.0.129 — reproduced only via a partial package directory
+
+On this PC, the current WinGet install of Copilot 1.0.129 resolves cleanly: the
+wrapper's discovery picks the WinGet target, `--version` parses 1.0.129, and the
+entrypoint is `LOCALAPPDATA/copilot/pkg/win32-x64/1.0.129/cli-main.js`. Same
+result under Git Bash and PowerShell environments. The earlier failure did not
+reproduce. Cause not established.
+
+The one reproduced path to that message: a `pkg/win32-x64/<version>` directory
+with no entrypoint (throwaway LOCALAPPDATA, package.json only) produces "entrypoint
+for version X not found" and plain fallback. Whether the earlier run hit a
+half-extracted directory is an unverified hypothesis.
+
+Observed side effect: running the real `copilot.exe --version` with a
+LOCALAPPDATA pointing at an empty folder extracted the full package there. Probes
+that execute the executable can write into a real cache when pointed at it.
+
+Fixed: `resolveLaunchTarget` kept only the first line of the resolver error, which
+dropped the searched roots and the expected path. The one-line message now carries
+the whole reason. Regression test: "an incomplete Copilot package directory names
+its searched root and expected path on one line".

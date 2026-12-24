@@ -2553,6 +2553,76 @@ test('unsupported Copilot CLI layouts start plain Copilot with a one-line messag
   }
 });
 
+test('an incomplete Copilot package directory names its searched root and expected path on one line', () => {
+  const { resolveLaunchTarget } = require('./copilot-hc.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-hc-launch-incomplete-'));
+  try {
+    const exe = path.join(tmpDir, 'copilot.exe');
+    fs.writeFileSync(exe, '', 'utf8');
+    const pkgSubdir = `${process.platform}-${process.arch}`;
+    fs.mkdirSync(path.join(tmpDir, 'pkg', pkgSubdir, '9.9.9'), { recursive: true });
+    const target = resolveLaunchTarget(exe, {
+      execVersion: 'GitHub Copilot CLI 9.9.9',
+      platform: process.platform,
+      arch: process.arch,
+      env: { LOCALAPPDATA: tmpDir, COPILOT_CACHE_HOME: tmpDir },
+      homedir: tmpDir,
+    });
+    assert.equal(target.plain, true);
+    assert.equal(target.message.split('\n').length, 1, 'fallback message must be one line');
+    assert.match(target.message, /entrypoint for version 9\.9\.9 not found/);
+    assert.ok(target.message.includes(tmpDir), 'message must name a searched root');
+    assert.ok(
+      target.message.includes(path.join('pkg', pkgSubdir, '9.9.9')),
+      'message must name the expected package directory',
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('a failed Copilot version probe names its cause on one line', () => {
+  const { resolveLaunchTarget } = require('./copilot-hc.js');
+  const fixtureDir = fs.mkdtempSync(path.join(__dirname, 'copilot-hc-version-fixture-'));
+  try {
+    const exe = path.join(fixtureDir, 'copilot.exe');
+    fs.writeFileSync(exe, '', 'utf8');
+    const target = resolveLaunchTarget(exe, {
+      platform: process.platform,
+      arch: process.arch,
+      env: { LOCALAPPDATA: fixtureDir, COPILOT_CACHE_HOME: fixtureDir },
+      homedir: fixtureDir,
+    });
+    assert.equal(target.plain, true);
+    assert.equal(target.message.split('\n').length, 1, 'fallback message must be one line');
+    assert.match(
+      target.message,
+      /Unable to read Copilot CLI version from .+ \((error code [A-Za-z0-9_]+|exit code -?\d+|signal \w+)\)/,
+    );
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test('a failed post-update tool copy prints one copilot-hc line and does not throw', () => {
+  const { syncToolsAfterUpdate } = require('./copilot-hc.js');
+  const cause = Object.assign(new Error('mkdir failed'), { code: 'EACCES' });
+  const failure = Object.assign(
+    new Error('Unable to sync Copilot executable to C:/Tools/CopilotCLI/copilot.exe'),
+    { cause },
+  );
+  assert.equal(syncToolsAfterUpdate('C:/unused/copilot.exe', () => {}), '');
+  let notice;
+  assert.doesNotThrow(() => {
+    notice = syncToolsAfterUpdate('C:/unused/copilot.exe', () => { throw failure; });
+  });
+  assert.equal(notice.split('\n').length, 1, 'notice must be one line');
+  assert.match(notice, /^\[copilot-hc\] /);
+  assert.match(notice, /Unable to sync Copilot executable/);
+  assert.match(notice, /EACCES/);
+  assert.match(notice, /continuing/);
+});
+
 test('untrusted Copilot CLI executables are still refused, never started plain', () => {
   const { resolveLaunchTarget } = require('./copilot-hc.js');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-hc-launch-untrusted-'));

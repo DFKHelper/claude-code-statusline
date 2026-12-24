@@ -763,6 +763,24 @@ function syncToolsCopilotExecutables(sourceExe, options = {}) {
   }
 }
 
+function describeCopilotExecFailure(error) {
+  if (typeof error?.code === 'string' && error.code) return `error code ${error.code}`;
+  if (error?.signal) return `signal ${error.signal}`;
+  if (Number.isInteger(error?.status)) return `exit code ${error.status}`;
+  return 'unknown failure';
+}
+
+function syncToolsAfterUpdate(updateTarget, syncFn = syncToolsCopilotExecutables) {
+  try {
+    syncFn(updateTarget);
+    return '';
+  } catch (error) {
+    const reason = String(error?.message || error).split('\n')[0];
+    const code = error?.cause?.code ? ` (${error.cause.code})` : '';
+    return `[copilot-hc] Copilot update finished, but copying it to the C:/Tools targets failed: ${reason}${code}; continuing.`;
+  }
+}
+
 function resolveCopilotEntrypoint(executable, options = {}) {
   if (!executable) throw new Error('Copilot CLI executable path is not configured');
 
@@ -827,7 +845,7 @@ function resolveCopilotEntrypoint(executable, options = {}) {
       });
     } catch (error) {
       throw new Error(
-        `Unable to read Copilot CLI version from ${approvedExecutable}`,
+        `Unable to read Copilot CLI version from ${approvedExecutable} (${describeCopilotExecFailure(error)})`,
         { cause: error },
       );
     }
@@ -883,7 +901,7 @@ function resolveLaunchTarget(executable, options = {}) {
   } catch (error) {
     const message = String(error?.message || error);
     if (/untrusted/i.test(message)) throw error;
-    const reason = message.split('\n')[0];
+    const reason = message.split('\n').map(line => line.trim()).filter(Boolean).join(' ');
     return {
       entrypoint: executable,
       plain: true,
@@ -1534,9 +1552,15 @@ if (require.main === module) {
     if (updateTarget) {
       const updateIsNpmShim = isCopilotCommandShim(updateTarget, process.platform);
       const updateCommand = updateIsNpmShim ? process.execPath : updateTarget;
-      const updateArgs = updateIsNpmShim
-        ? [resolveCopilotEntrypoint(updateTarget), ...cliArgs]
-        : cliArgs;
+      let updateArgs = cliArgs;
+      if (updateIsNpmShim) {
+        try {
+          updateArgs = [resolveCopilotEntrypoint(updateTarget), ...cliArgs];
+        } catch (error) {
+          console.error(`[copilot-hc] Copilot update not started: ${String(error?.message || error).replace(/\s+/g, ' ').trim()}`);
+          process.exit(1);
+        }
+      }
       const updateResult = spawnSync(updateCommand, updateArgs, {
         stdio: 'inherit',
         windowsHide: false,
@@ -1553,7 +1577,8 @@ if (require.main === module) {
 
       const updateExitCode = Number.isInteger(updateResult.status) ? updateResult.status : 1;
       if (updateExitCode === 0 && isVerifiedCopilotInstallExecutable(updateTarget)) {
-        syncToolsCopilotExecutables(updateTarget);
+        const syncNotice = syncToolsAfterUpdate(updateTarget);
+        if (syncNotice) console.error(syncNotice);
       }
       process.exit(updateExitCode);
     }
@@ -1702,6 +1727,7 @@ module.exports = {
   findCopilotExecutable,
   resolveCopilotEntrypoint,
   resolveLaunchTarget,
+  syncToolsAfterUpdate,
   isSessionCleanupEnabled,
   sanitizeManagedSettingsCache,
   resolveConfiguredModel,
